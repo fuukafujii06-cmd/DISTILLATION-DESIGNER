@@ -40,6 +40,17 @@ def psat_kpa(c: Comp, T: float) -> float:
 LIGHT_KEY_NO = 2
 HEAVY_KEY_NO = 4
 
+# Absolute zero is -273.15 degC; all degC/K conversions use this offset.
+KELVIN_OFFSET = 273.15
+
+
+def celsius_to_kelvin(t_celsius: float) -> float:
+    return t_celsius + KELVIN_OFFSET
+
+
+def kelvin_to_celsius(t_kelvin: float) -> float:
+    return t_kelvin - KELVIN_OFFSET
+
 # The default split reproduces the final distillate flow rates printed in the PDF:
 # [0.6, 204.0, 1.0, 0.3, 0.0] kmol/h for the base feed.
 DEFAULT_DISTILLATE_RECOVERY = (
@@ -87,6 +98,56 @@ def bubble_point_temperature(comps, liquid_x, pressure_kpa,
     return 0.5 * (t_low + t_high)
 
 
+def dew_point_temperature(comps, vapor_y, pressure_kpa,
+                          t_low=250.0, t_high=450.0):
+    """Solve sum(P * y_i / Psat_i(T)) = 1 by bisection (dew point).
+
+    This is the lecture handout's equation for the top-stage temperature T1,
+    where the vapour leaving stage 1 has the distillate composition y1i = xDi.
+    """
+    if pressure_kpa <= 0:
+        raise ValueError("気液平衡計算の圧力は正である必要があります。")
+    if len(comps) != len(vapor_y):
+        raise ValueError("成分数と気相組成の要素数が一致しません。")
+    if any((not math.isfinite(y)) or y < 0 for y in vapor_y):
+        raise ValueError("気相組成に負値または非有限値があります。")
+    y_sum = sum(vapor_y)
+    if not math.isclose(y_sum, 1.0, rel_tol=0.0, abs_tol=1e-8):
+        raise ValueError(f"気相組成の合計が1ではありません: sum(y)={y_sum:.12g}")
+
+    def residual(T):
+        return sum(pressure_kpa * y / psat_kpa(c, T)
+                   for c, y in zip(comps, vapor_y)) - 1.0
+
+    f_low, f_high = residual(t_low), residual(t_high)
+    if not (math.isfinite(f_low) and math.isfinite(f_high)) or f_low < 0 or f_high > 0:
+        raise RuntimeError(
+            "露点を探索区間内で括れませんでした。"
+            f" P={pressure_kpa:.6g} kPa, "
+            f"f({t_low:g} K)={f_low:.6g}, f({t_high:g} K)={f_high:.6g}"
+        )
+
+    for _ in range(160):
+        t_mid = 0.5 * (t_low + t_high)
+        f_mid = residual(t_mid)
+        if abs(f_mid) <= 1e-10:
+            return t_mid
+        if f_mid > 0:
+            t_low = t_mid
+        else:
+            t_high = t_mid
+    return 0.5 * (t_low + t_high)
+
+
+def top_stage_temperature(comps, xD, P1, t1_mode="dew"):
+    """T1 by the selected method: 'dew' (handout) or 'bubble'."""
+    if t1_mode == "dew":
+        return dew_point_temperature(comps, xD, P1)
+    if t1_mode == "bubble":
+        return bubble_point_temperature(comps, xD, P1)
+    raise ValueError(f"塔頂温度の解法が不正です: {t1_mode!r}（'dew' か 'bubble'）")
+
+
 def molokanov_Y(X: float) -> float:
     if not math.isfinite(X) or X <= 0:
         raise ValueError(f"Molokanov式のXは正である必要があります: X={X}")
@@ -130,6 +191,76 @@ def fenske_all_pairs(comps, top_flow, bottom_flow, T_top, T_bottom):
             Sm = log_separation / math.log(alpha_av)
             pairs.append((f"{comps[i].no}-{comps[j].no}", Sm))
     return pairs
+
+
+def adjust_split_fenske(comps, d_flow, b_flow, TR, dP_pipe, dP_tray,
+                        t1_mode="dew", max_iter=100, tol=1e-10):
+    """Redistribute non-key components so every Fenske pair gives the same Sm.
+
+    The key-component split (light/heavy key distillate flows) is kept as
+    given; each non-key component i is redistributed with
+        d_i / b_i = (d_HK / b_HK) * alpha_i,HK,av ** Sm
+    where Sm is the key-pair minimum step count and alpha_i,HK,av is the
+    geometric-mean relative volatility against the heavy key.  Pressures and
+    top/bottom temperatures are recomputed each iteration because they depend
+    on the compositions.  Returns (d_flow, b_flow, history); every iteration
+    is recorded in history so the adjustment can be traced afterwards.
+    """
+    index = {c.no: i for i, c in enumerate(comps)}
+    lk, hk = index[LIGHT_KEY_NO], index[HEAVY_KEY_NO]
+    d = [float(v) for v in d_flow]
+    b = [float(v) for v in b_flow]
+    history = []
+    for iteration in range(1, max_iter + 1):
+        D, B = sum(d), sum(b)
+        xD = [v / D for v in d]
+        xB = [v / B for v in b]
+        PR = sum(x * psat_kpa(c, TR) for c, x in zip(comps, xD))
+        P1 = PR + dP_pipe
+        PW = P1 + dP_tray
+        T1 = top_stage_temperature(comps, xD, P1, t1_mode)
+        TW = bubble_point_temperature(comps, xB, PW)
+        pair_dict = dict(fenske_all_pairs(comps, d, b, T1, TW))
+        Sm = pair_dict.get(f"{LIGHT_KEY_NO}-{HEAVY_KEY_NO}", float("nan"))
+        if not math.isfinite(Sm) or Sm <= 0:
+            raise RuntimeError("分配自動調整：キー成分のSmを計算できません。")
+        if b[hk] <= 0 or d[hk] <= 0:
+            raise RuntimeError("分配自動調整：高沸点限界成分の留出・缶出流量が正である必要があります。")
+        log_r_hk = math.log(d[hk]) - math.log(b[hk])
+        new_d = list(d)
+        for i, c in enumerate(comps):
+            if i in (lk, hk):
+                continue
+            alpha_av = math.sqrt(
+                (psat_kpa(c, T1) / psat_kpa(comps[hk], T1))
+                * (psat_kpa(c, TW) / psat_kpa(comps[hk], TW))
+            )
+            log_r = log_r_hk + Sm * math.log(alpha_av)
+            # d_i = F_i * r/(1+r), evaluated stably for very large/small r.
+            if log_r >= 0:
+                new_d[i] = c.F / (1.0 + math.exp(-log_r))
+            else:
+                r = math.exp(log_r)
+                new_d[i] = c.F * r / (1.0 + r)
+        change = max(abs(new_d[i] - d[i]) for i in range(len(comps)))
+        history.append({
+            "iteration": iteration, "D": D, "B": B,
+            "PR": PR, "P1": P1, "PW": PW, "T1": T1, "TW": TW,
+            "Sm": Sm, "d_flow": list(new_d),
+            "b_flow": [c.F - v for c, v in zip(comps, new_d)],
+            "max_change": change,
+        })
+        d = new_d
+        b = [c.F - v for c, v in zip(comps, d)]
+        if change <= tol:
+            break
+    if not history or history[-1]["max_change"] > tol:
+        final_change = history[-1]["max_change"] if history else float("inf")
+        raise RuntimeError(
+            "分配自動調整が収束しませんでした。"
+            f" max_iter={max_iter}, 最終最大変化量={final_change:.6g}, tol={tol:.6g}"
+        )
+    return d, b, history
 
 
 def solve_q_flash(comps, zF, PF, TF):
@@ -443,7 +574,26 @@ def apply_axes_style(ax, *, right_ticks=True):
         spine.set_linewidth(1.4)
 
 
-def make_mccabe_figure(res, figsize=(7.2, 6.0)):
+# All figures are monochrome (black/grey, distinguished by line style and
+# marker) so they stay readable in black-and-white printing.
+MONO = {
+    "black": "#000000",
+    "dark": "#333333",
+    "mid": "#666666",
+    "light": "#999999",
+    "pale": "#bbbbbb",
+}
+
+
+def place_legend(ax, legend_outside=True, **kwargs):
+    """Place the legend outside the plot area (right) or inside it."""
+    if legend_outside:
+        return ax.legend(loc="upper left", bbox_to_anchor=(1.02, 1.0),
+                         borderaxespad=0.0, **kwargs)
+    return ax.legend(loc="best", **kwargs)
+
+
+def make_mccabe_figure(res, figsize=(7.2, 6.0), legend_outside=None):
     fig = Figure(figsize=figsize, dpi=100)
     ax = fig.add_subplot(111)
     data = res.get("mccabe")
@@ -457,28 +607,37 @@ def make_mccabe_figure(res, figsize=(7.2, 6.0)):
     xs = [i / 400 for i in range(401)]
     alpha = data["alpha_av"]
     ys = [alpha * x / (1.0 + (alpha - 1.0) * x) for x in xs]
-    ax.plot(xs, ys, label="気液平衡曲線", linewidth=2.0)
-    ax.plot([0, 1], [0, 1], linestyle="--", linewidth=1.0, label="対角線 y=x")
+    if legend_outside is None:
+        legend_outside = res.get("legend_outside", True)
+    ax.plot(xs, ys, label="気液平衡曲線", linewidth=2.0, color=MONO["black"])
+    ax.plot([0, 1], [0, 1], linestyle="--", linewidth=1.0, label="対角線 y=x",
+            color=MONO["light"])
 
     xr = [data["xq"] + (data["xD"] - data["xq"]) * i / 100 for i in range(101)]
     ax.plot(xr, [data["m_rect"] * x + data["b_rect"] for x in xr],
-            label="精留部操作線", linewidth=1.8)
+            label="精留部操作線", linewidth=1.8, color=MONO["dark"],
+            linestyle="-")
     xs_strip = [data["xB"] + (data["xq"] - data["xB"]) * i / 100 for i in range(101)]
     ax.plot(xs_strip, [data["m_strip"] * x + data["b_strip"] for x in xs_strip],
-            label="回収部操作線", linewidth=1.8)
+            label="回収部操作線", linewidth=1.8, color=MONO["dark"],
+            linestyle="--")
 
     if data["qline"]["vertical"]:
-        ax.axvline(data["qline"]["x"], linestyle=":", linewidth=1.4, label="q線")
+        ax.axvline(data["qline"]["x"], linestyle=":", linewidth=1.4, label="q線",
+                   color=MONO["mid"])
     else:
         qdata = data["qline"]
         qx = [i / 200 for i in range(201)]
         qy = [qdata["m"] * x + qdata["b"] for x in qx]
-        ax.plot(qx, qy, linestyle=":", linewidth=1.4, label="q線")
+        ax.plot(qx, qy, linestyle=":", linewidth=1.4, label="q線",
+                color=MONO["mid"])
 
     ax.plot(data["step_x"], data["step_y"], linewidth=1.35,
-            label=f"階段作図 ({data['stages']}段)")
+            label=f"階段作図 ({data['stages']}段)", color=MONO["black"],
+            linestyle="-.")
     ax.scatter([data["xD"], data["xB"], data["zF"]],
-               [data["xD"], data["xB"], data["zF"]], s=24, zorder=5)
+               [data["xD"], data["xB"], data["zF"]], s=24, zorder=5,
+               facecolors="white", edgecolors=MONO["black"])
     ax.set_xlim(0.0, 1.0)
     ax.set_ylim(0.0, 1.0)
     ax.set_xlabel("液相キー成分モル分率 x (C3H8 / (C3H8+n-C4H10))")
@@ -488,12 +647,20 @@ def make_mccabe_figure(res, figsize=(7.2, 6.0)):
         f"αav={data['alpha_av']:.4f}, R={res['R']:.4f}, q={res['q']:.4f}"
     )
     apply_axes_style(ax)
-    ax.legend(loc="best", fontsize=8)
-    fig.tight_layout()
+    # The x/y mole-fraction axes must remain geometrically equal.  This avoids
+    # horizontal stretching when the Tk window is maximized or resized.
+    ax.set_aspect("equal", adjustable="box")
+    place_legend(ax, legend_outside, fontsize=8)
+    # Reserve a stable legend/title margin instead of tight_layout(), whose
+    # result can vary with the first canvas size and clip on later resizes.
+    if legend_outside:
+        fig.subplots_adjust(left=0.13, right=0.73, bottom=0.13, top=0.84)
+    else:
+        fig.subplots_adjust(left=0.13, right=0.96, bottom=0.13, top=0.84)
     return fig
 
 
-def make_stream_profile_figure(res, figsize=(7.2, 5.2)):
+def make_stream_profile_figure(res, figsize=(7.2, 5.2), legend_outside=None):
     """Dual-y-axis stream-state plot: temperature (left), pressure (right)."""
     fig = Figure(figsize=figsize, dpi=100)
     ax_t = fig.add_subplot(111)
@@ -502,11 +669,15 @@ def make_stream_profile_figure(res, figsize=(7.2, 5.2)):
     positions = [1, 2, 3]
     temperatures = [res["TR"], res["TF"], res["TW"]]
     pressures = [res["PR"], res["PF"], res["PW"]]
+    if legend_outside is None:
+        legend_outside = res.get("legend_outside", True)
     line_t, = ax_t.plot(positions, temperatures, marker="o", linewidth=2.0,
-                        label="温度 [K]")
+                        label="温度 [K]", color=MONO["black"],
+                        markerfacecolor="white", linestyle="-")
     line_p, = ax_p.plot(positions, pressures, marker="x", markersize=8,
                         markeredgewidth=2.0, linewidth=2.0,
-                        label="圧力 [kPa]")
+                        label="圧力 [kPa]", color=MONO["mid"],
+                        linestyle="--")
     ax_t.set_xticks(positions, labels)
     ax_t.set_xlim(0.7, 3.3)
     ax_t.set_ylabel("温度 [K]")
@@ -517,27 +688,40 @@ def make_stream_profile_figure(res, figsize=(7.2, 5.2)):
     apply_axes_style(ax_p, right_ticks=True)
     ax_t.tick_params(axis="y", right=False)
     ax_p.tick_params(axis="x", top=True, direction="in", labeltop=False)
-    ax_t.legend([line_t, line_p], [line_t.get_label(), line_p.get_label()], loc="best")
+    if legend_outside:
+        ax_t.legend([line_t, line_p],
+                    [line_t.get_label(), line_p.get_label()],
+                    loc="upper left", bbox_to_anchor=(1.14, 1.0),
+                    borderaxespad=0.0)
+    else:
+        ax_t.legend([line_t, line_p],
+                    [line_t.get_label(), line_p.get_label()], loc="best")
     fig.tight_layout()
     return fig
 
 
-def make_diagnostic_figure(res, figsize=(10.0, 4.4)):
+def make_diagnostic_figure(res, figsize=(10.0, 4.4), legend_outside=None):
     fig = Figure(figsize=figsize, dpi=100)
     ax_q = fig.add_subplot(121)
     ax_k = fig.add_subplot(122)
 
+    if legend_outside is None:
+        legend_outside = res.get("legend_outside", True)
     qs = [i / 1000 for i in range(1001)]
     fs = [res["q_func"](q) for q in qs]
-    ax_q.plot(qs, fs, linewidth=1.8, label="f(q)")
-    ax_q.axhline(0.0, linestyle="--", linewidth=1.0)
+    ax_q.plot(qs, fs, linewidth=1.8, label="f(q)", color=MONO["black"])
+    ax_q.axhline(0.0, linestyle="--", linewidth=1.0, color=MONO["light"])
     ax_q.axvline(res["q"], linestyle=":", linewidth=1.4,
-                 label=f"q={res['q']:.5f}")
+                 label=f"q={res['q']:.5f}", color=MONO["mid"])
     ax_q.set_xlabel("q")
     ax_q.set_ylabel("f(q)")
     ax_q.set_title("フラッシュ方程式")
     apply_axes_style(ax_q)
-    ax_q.legend(fontsize=8)
+    if legend_outside:
+        ax_q.legend(fontsize=8, loc="upper center",
+                    bbox_to_anchor=(0.5, -0.16), borderaxespad=0.0, ncol=2)
+    else:
+        ax_q.legend(fontsize=8)
 
     alphas = res["alphas"]
     low, high = min(alphas), max(alphas)
@@ -553,17 +737,21 @@ def make_diagnostic_figure(res, figsize=(10.0, 4.4)):
                 gs.append(value if math.isfinite(value) and abs(value) < 30 else float("nan"))
             except (ZeroDivisionError, ValueError):
                 gs.append(float("nan"))
-    ax_k.plot(ks, gs, linewidth=1.5, label="g(k)")
-    ax_k.axhline(0.0, linestyle="--", linewidth=1.0)
+    ax_k.plot(ks, gs, linewidth=1.5, label="g(k)", color=MONO["black"])
+    ax_k.axhline(0.0, linestyle="--", linewidth=1.0, color=MONO["light"])
     for root in res["roots"]:
-        ax_k.axvline(root, linestyle=":", linewidth=1.2)
+        ax_k.axvline(root, linestyle=":", linewidth=1.2, color=MONO["mid"])
     for alpha in alphas:
-        ax_k.axvline(alpha, linestyle="--", linewidth=0.7, alpha=0.5)
+        ax_k.axvline(alpha, linestyle="--", linewidth=0.7, color=MONO["pale"])
     ax_k.set_xlabel("k")
     ax_k.set_ylabel("g(k)")
     ax_k.set_title("Underwood方程式")
     apply_axes_style(ax_k)
-    ax_k.legend(fontsize=8)
+    if legend_outside:
+        ax_k.legend(fontsize=8, loc="upper center",
+                    bbox_to_anchor=(0.5, -0.16), borderaxespad=0.0, ncol=2)
+    else:
+        ax_k.legend(fontsize=8)
     fig.tight_layout()
     return fig
 
@@ -585,10 +773,22 @@ def save_plot_files(case_name, res, out_dir):
 
 def run_case(
     case_name, comps, d_flow, b_flow,
-    TF=340.15, TR=323.15,
+    TF=celsius_to_kelvin(67.0), TR=celsius_to_kelvin(50.0),
     dP_pipe=73.0, dP_tray=47.0, R_mult=1.5, eta=0.8,
-    plot=False, out_dir=None,
+    plot=False, out_dir=None, *,
+    t1_mode="dew", split_mode="manual", legend_outside=True,
 ):
+    """Run one design case.
+
+    t1_mode: 'dew' solves the handout's dew-point equation for T1,
+             'bubble' solves the bubble-point equation instead.
+    split_mode: 'manual' uses d_flow/b_flow as given;
+                'auto' first redistributes the non-key components with
+                adjust_split_fenske so all Fenske pairs agree on Sm
+                (key-component split stays as given).
+    Every step appends a line to res['trace'] with the formula and the
+    numbers substituted into it, so the whole calculation can be followed.
+    """
     out_dir = Path(out_dir) if out_dir is not None else Path(__file__).resolve().parent
 
     if not (len(comps) == len(d_flow) == len(b_flow)):
@@ -602,6 +802,50 @@ def run_case(
         raise ValueError("還流倍率 R/Rm は1より大きい値にしてください。")
     if not math.isfinite(eta) or not 0 < eta <= 1:
         raise ValueError("塔効率ηは0より大きく1以下で入力してください。")
+    if t1_mode not in ("dew", "bubble"):
+        raise ValueError(f"塔頂温度の解法が不正です: {t1_mode!r}")
+    if split_mode not in ("manual", "auto"):
+        raise ValueError(f"分配調整モードが不正です: {split_mode!r}")
+
+    trace = []
+    trace.append(
+        f"入力: TF={TF:.4f} K ({kelvin_to_celsius(TF):.2f} ℃), "
+        f"TR={TR:.4f} K ({kelvin_to_celsius(TR):.2f} ℃), "
+        f"ΔP_pipe={dP_pipe:g} kPa, ΔP_tray={dP_tray:g} kPa, "
+        f"R/Rm={R_mult:g}, η={eta:g}, "
+        f"塔頂温度の解法={'露点型（資料）' if t1_mode == 'dew' else '泡点型'}, "
+        f"分配調整={'自動（Fenske整合）' if split_mode == 'auto' else '手動（入力値）'}"
+    )
+    trace.append(
+        "原料流量 [kmol/h]: "
+        + ", ".join(f"{c.name}={c.F:g}" for c in comps)
+    )
+    trace.append(
+        "分配（入力）留出 d [kmol/h]: "
+        + ", ".join(f"{c.name}={v:.6f}" for c, v in zip(comps, d_flow))
+        + " / 缶出 b [kmol/h]: "
+        + ", ".join(f"{c.name}={v:.6f}" for c, v in zip(comps, b_flow))
+    )
+
+    split_history = []
+    if split_mode == "auto":
+        d_flow, b_flow, split_history = adjust_split_fenske(
+            comps, d_flow, b_flow, TR, dP_pipe, dP_tray, t1_mode=t1_mode
+        )
+        for h in split_history:
+            trace.append(
+                f"分配自動調整 反復{h['iteration']}: D={h['D']:.6f}, B={h['B']:.6f} kmol/h, "
+                f"PR={h['PR']:.4f}, P1={h['P1']:.4f}, PW={h['PW']:.4f} kPa, "
+                f"T1={h['T1']:.4f} K, TW={h['TW']:.4f} K, Sm(キー)={h['Sm']:.6f}, "
+                f"最大変化={h['max_change']:.3e} kmol/h, "
+                "d=[" + ", ".join(f"{v:.6f}" for v in h["d_flow"]) + "]"
+            )
+        trace.append(
+            "分配（自動調整後）留出 d [kmol/h]: "
+            + ", ".join(f"{c.name}={v:.6f}" for c, v in zip(comps, d_flow))
+            + " / 缶出 b [kmol/h]: "
+            + ", ".join(f"{c.name}={v:.6f}" for c, v in zip(comps, b_flow))
+        )
 
     for comp, d, b in zip(comps, d_flow, b_flow):
         if not all(math.isfinite(v) for v in (comp.F, d, b)):
@@ -629,9 +873,40 @@ def run_case(
     PR = sum(x * psat_kpa(c, TR) for c, x in zip(comps, xD))
     P1 = PR + dP_pipe
     PW = P1 + dP_tray
-    T1 = bubble_point_temperature(comps, xD, P1)
+    T1 = top_stage_temperature(comps, xD, P1, t1_mode)
     TW = bubble_point_temperature(comps, xB, PW)
     PF = 0.5 * (P1 + PW)
+    trace.append(
+        "PR = Σ xD_i p_i(TR) = "
+        + " + ".join(f"{x:.6f}×{psat_kpa(c, TR):.3f}" for c, x in zip(comps, xD))
+        + f" = {PR:.4f} kPa"
+    )
+    trace.append(f"P1 = PR + ΔP_pipe = {PR:.4f} + {dP_pipe:g} = {P1:.4f} kPa")
+    trace.append(f"PW = P1 + ΔP_tray = {P1:.4f} + {dP_tray:g} = {PW:.4f} kPa")
+    if t1_mode == "dew":
+        check = sum(P1 * x / psat_kpa(c, T1) for c, x in zip(comps, xD))
+        trace.append(
+            f"T1（露点型）: Σ P1 xD_i/p_i(T1) = 1 を解いて T1 = {T1:.4f} K"
+            f"（検算: 左辺 = {check:.8f}）"
+        )
+    else:
+        check = sum(x * psat_kpa(c, T1) for c, x in zip(comps, xD)) / P1
+        trace.append(
+            f"T1（泡点型）: Σ xD_i p_i(T1)/P1 = 1 を解いて T1 = {T1:.4f} K"
+            f"（検算: 左辺 = {check:.8f}）"
+        )
+    check_w = sum(x * psat_kpa(c, TW) for c, x in zip(comps, xB)) / PW
+    trace.append(
+        f"TW（泡点）: Σ xB_i p_i(TW)/PW = 1 を解いて TW = {TW:.4f} K"
+        f"（検算: 左辺 = {check_w:.8f}）"
+    )
+    trace.append(f"PF = (P1 + PW)/2 = ({P1:.4f} + {PW:.4f})/2 = {PF:.4f} kPa")
+    trace.append(
+        f"仕様判定: 留出プロパン xD = {xD[1]:.6f}（≧0.985: "
+        f"{'OK' if xD[1] >= 0.985 else 'NG'}）, "
+        f"缶出全ブタン xB = {xB[2] + xB[3]:.6f}（≧0.980: "
+        f"{'OK' if xB[2] + xB[3] >= 0.980 else 'NG'}）"
+    )
 
     # Fenske: all ordered pairs are evaluated; the selected key pair is used
     # for the shortcut design result.
@@ -645,6 +920,12 @@ def run_case(
             "キー成分の留出・缶出流量がすべて正か確認してください。"
         )
     Nm = Sm - 1.0
+    trace.append(
+        f"Fenske（キー {LIGHT_KEY_NO}-{HEAVY_KEY_NO}）: Sm = {Sm:.6f}, "
+        f"Nm = Sm - 1 = {Nm:.6f}; 全ペア: "
+        + "; ".join(f"{k}={v:.4f}" if math.isfinite(v) else f"{k}=—"
+                    for k, v in pairs)
+    )
 
     # Flash and Underwood.
     q, K, q_func = solve_q_flash(comps, zF, PF, TF)
@@ -654,6 +935,19 @@ def run_case(
         heavy_key_no=HEAVY_KEY_NO,
     )
     R = R_mult * Rm
+    trace.append(
+        f"フラッシュ: PF={PF:.4f} kPa, TF={TF:.4f} K, "
+        "K_i=[" + ", ".join(f"{v:.6f}" for v in K) + f"], q = {q:.8f}"
+    )
+    trace.append(
+        "Underwood: αF1i=["
+        + ", ".join(f"{v:.6f}" for v in alphas)
+        + "], kの根=["
+        + ", ".join(f"{v:.8f}" for v in roots)
+        + "], Rm(k)=["
+        + ", ".join(f"{v:.8f}" for v in rms)
+        + f"], Rm（平均）= {Rm:.8f}, R = {R_mult:g}×Rm = {R:.8f}"
+    )
 
     # Gilliland / Molokanov stage estimate.
     X = (R - Rm) / (R + 1.0)
@@ -661,6 +955,11 @@ def run_case(
     S = (Sm + Y) / (1.0 - Y)
     N = S - 1.0
     N_actual = math.ceil(N / eta)
+    trace.append(
+        f"Gilliland/Molokanov: X=(R-Rm)/(R+1) = {X:.8f}, Y = {Y:.8f}, "
+        f"S=(Sm+Y)/(1-Y) = {S:.6f}, N=S-1 = {N:.6f}, "
+        f"実段数=ceil(N/η)=ceil({N:.6f}/{eta:g}) = {N_actual} 段"
+    )
 
     # Feed flash phases.
     xF = [zi / (q + (1.0 - q) * ki) for zi, ki in zip(zF, K)]
@@ -694,6 +993,12 @@ def run_case(
     else:
         feed_pairs = [(f"{key_pair}", float("nan"))]
         NmF = NF = NF_actual = None
+    trace.append(
+        f"原料供給段（Molokanov法）: NmF = {NmF}, NF = {NF}, "
+        f"実供給段 = {NF_actual}"
+        if NmF is not None else
+        "原料供給段（Molokanov法）: 液相供給がほぼ0のため適用不可"
+    )
 
     # Kirkbride is a separate empirical estimate; do not silently replace the
     # handout's Fenske/Molokanov feed-stage estimate with it.
@@ -760,6 +1065,10 @@ def run_case(
         "p_top": p_top, "p_bottom": p_bottom,
         "alpha_feed": alpha_feed,
         "antoine_warnings": antoine_warnings,
+        "t1_mode": t1_mode, "split_mode": split_mode,
+        "legend_outside": legend_outside,
+        "d_flow": list(d_flow), "b_flow": list(b_flow),
+        "split_history": split_history, "trace": trace,
         "fenske_pairs": "; ".join(f"{k}:{v:.4f}" for k, v in pairs),
         "feed_fenske_pairs": "; ".join(f"{k}:{v:.4f}" for k, v in feed_pairs),
         "roots": roots,
@@ -790,11 +1099,43 @@ def read_float_or_default(raw: str, default: float, label: str) -> float:
 def format_calculation_report(res, comps):
     lines = []
     lines.append(f"【計算ケース】{res['case']}")
+    lines.append(
+        f"塔頂温度T1の解法：{'露点型（資料）Σ P1 xDi/p1i(T1)=1' if res.get('t1_mode', 'dew') == 'dew' else '泡点型 Σ xDi p_i(T1)/P1=1'}"
+        f" / 分配調整：{'自動（Fenske整合）' if res.get('split_mode') == 'auto' else '手動（入力値）'}"
+    )
+    lines.append(
+        f"温度換算：0 ℃ = {KELVIN_OFFSET} K（絶対零度 -{KELVIN_OFFSET} ℃）; "
+        f"TF={res['TF']:.4f} K ({kelvin_to_celsius(res['TF']):.2f} ℃), "
+        f"TR={res['TR']:.4f} K ({kelvin_to_celsius(res['TR']):.2f} ℃)"
+    )
+    if res.get("split_history"):
+        lines.append("分配自動調整の反復履歴（キー成分の分配は固定、非キー成分を再分配）：")
+        for h in res["split_history"]:
+            lines.append(
+                f"  反復{h['iteration']}: D={h['D']:.6f}, B={h['B']:.6f} kmol/h, "
+                f"PR={h['PR']:.4f}, P1={h['P1']:.4f}, PW={h['PW']:.4f} kPa, "
+                f"T1={h['T1']:.4f} K, TW={h['TW']:.4f} K, Sm={h['Sm']:.6f}, "
+                f"最大変化={h['max_change']:.3e}, "
+                "d=[" + ", ".join(f"{v:.6f}" for v in h["d_flow"]) + "]"
+            )
     lines.append("")
     lines.append("[1] 原料・製品の物質収支")
     lines.append(f"F = {res['F_tot']:.8f} kmol/h")
     lines.append(f"D = {res['D']:.8f} kmol/h, B = {res['B']:.8f} kmol/h")
     lines.append(f"F - D - B = {res['F_tot'] - res['D'] - res['B']:.3e} kmol/h")
+    lines.append("成分       原料F       留出d       缶出b       xD          xB")
+    d_flow = res.get("d_flow") or res.get("_distillate_flow") or [0.0] * len(comps)
+    b_flow = res.get("b_flow") or res.get("_bottoms_flow") or [0.0] * len(comps)
+    for i, c in enumerate(comps):
+        lines.append(
+            f"{c.name:<9} {c.F:>10.5f} {d_flow[i]:>10.5f} {b_flow[i]:>10.5f} "
+            f"{res['xD'][i]:>10.7f} {res['xB'][i]:>10.7f}"
+        )
+    lines.append(
+        f"仕様判定：留出プロパン xD={res['xD_C3']:.6f}（≧0.985）, "
+        f"缶出全ブタン xB={res['xB_C4tot']:.6f}（≧0.980）→ "
+        f"{'OK' if res['spec_ok'] else 'NG'}"
+    )
     lines.append("")
 
     lines.append("[2] Antoine式：蒸気圧")
@@ -821,7 +1162,10 @@ def format_calculation_report(res, comps):
     lines.append(f"P1 = PR + ΔP_pipe = {res['P1']:.6f} kPa")
     lines.append(f"PW = P1 + ΔP_tray,total = {res['PW']:.6f} kPa")
     lines.append(f"PF = (P1 + PW)/2 = {res['PF']:.6f} kPa")
-    lines.append(f"塔頂：Σ(xD_i p_sat,i(T1))/P1 = 1 → T1 = {res['T1']:.6f} K")
+    if res.get("t1_mode", "dew") == "dew":
+        lines.append(f"塔頂（露点型・資料）：Σ(P1 xD_i/p_sat,i(T1)) = 1 → T1 = {res['T1']:.6f} K")
+    else:
+        lines.append(f"塔頂（泡点型）：Σ(xD_i p_sat,i(T1))/P1 = 1 → T1 = {res['T1']:.6f} K")
     lines.append(f"塔底：Σ(xB_i p_sat,i(TW))/PW = 1 → TW = {res['TW']:.6f} K")
     lines.append("")
 
@@ -914,6 +1258,9 @@ def format_calculation_report(res, comps):
         lines.append(f"q線と精留部操作線の交点：(xq,yq)=({mt['xq']:.8f}, {mt['yq']:.8f})")
         lines.append(f"階段作図段数={mt['stages']} 段（全縮器を除き、再沸器側接触を含む近似）")
     lines.append("※多成分系をキー2成分に縮約した図であり、Fenske-Underwood-Gilliland法の段数を置き換える厳密計算ではありません。")
+    lines.append("")
+    lines.append("[11] 計算トレース（入力・式・代入した数値の記録）")
+    lines.extend(f"  {line}" for line in res.get("trace", []))
     return "\n".join(lines)
 
 
@@ -934,8 +1281,8 @@ class DistillationGUI(tk.Tk):
         cond.pack(fill="x", padx=10, pady=7)
         self.vars = {
             "case": tk.StringVar(value="BaseCase"),
-            "TF": tk.StringVar(value="340.15"),
-            "TR": tk.StringVar(value="323.15"),
+            "TF": tk.StringVar(value=f"{celsius_to_kelvin(67.0):.2f}"),
+            "TR": tk.StringVar(value=f"{celsius_to_kelvin(50.0):.2f}"),
             "dP_pipe": tk.StringVar(value="73.0"),
             "dP_tray": tk.StringVar(value="47.0"),
             "R_mult": tk.StringVar(value="1.5"),
@@ -955,6 +1302,27 @@ class DistillationGUI(tk.Tk):
             )
         for col in range(4):
             cond.columnconfigure(col, weight=1)
+
+        opt = ttk.LabelFrame(self, text="計算・表示オプション")
+        opt.pack(fill="x", padx=10, pady=6)
+        self.t1_mode_var = tk.StringVar(value="露点型（資料）")
+        self.split_mode_var = tk.StringVar(value="手動（入力値）")
+        self.legend_outside_var = tk.BooleanVar(value=True)
+        ttk.Label(opt, text="塔頂温度T1の解法").grid(row=0, column=0, sticky="w", **pad)
+        ttk.Combobox(opt, textvariable=self.t1_mode_var, state="readonly",
+                     values=["露点型（資料）", "泡点型"], width=16).grid(
+            row=1, column=0, sticky="ew", **pad)
+        ttk.Label(opt, text="成分分配の調整").grid(row=0, column=1, sticky="w", **pad)
+        ttk.Combobox(opt, textvariable=self.split_mode_var, state="readonly",
+                     values=["手動（入力値）", "自動（Fenske整合）"], width=20).grid(
+            row=1, column=1, sticky="ew", **pad)
+        ttk.Checkbutton(opt, text="凡例をプロット領域の外に表示",
+                        variable=self.legend_outside_var).grid(
+            row=1, column=2, sticky="w", **pad)
+        ttk.Label(opt, text="グラフはモノクロ表示（線種・マーカーで区別）").grid(
+            row=1, column=3, sticky="w", **pad)
+        for col in range(4):
+            opt.columnconfigure(col, weight=1)
 
         tbl = ttk.LabelFrame(self, text="成分流量 [kmol/h]（留出・缶出は空白で自動計算）")
         tbl.pack(fill="x", padx=10, pady=6)
@@ -1059,8 +1427,26 @@ class DistillationGUI(tk.Tk):
         for child in parent.winfo_children():
             child.destroy()
         canvas = FigureCanvasTkAgg(fig, master=parent)
+        widget = canvas.get_tk_widget()
+        widget.pack(fill="both", expand=True)
+
+        # Keep the figure canvas synchronized with the actual tab size.  The
+        # McCabe axes additionally use aspect='equal', so its 0..1 x/y square
+        # remains square in both windowed and full-screen layouts.
+        resize_state = {"last": None}
+        def _on_canvas_configure(event):
+            width = max(480, int(event.width))
+            height = max(360, int(event.height))
+            size = (width, height)
+            if resize_state["last"] == size:
+                return
+            resize_state["last"] = size
+            dpi = fig.get_dpi()
+            fig.set_size_inches(width / dpi, height / dpi, forward=False)
+            canvas.draw_idle()
+
+        widget.bind("<Configure>", _on_canvas_configure, add="+")
         canvas.draw()
-        canvas.get_tk_widget().pack(fill="both", expand=True)
         return canvas
 
     def _fill_stream_tables(self, res, comps):
@@ -1098,8 +1484,8 @@ class DistillationGUI(tk.Tk):
     def execute(self, save_graphs=False):
         try:
             case_name = self.vars["case"].get().strip() or "Custom"
-            TF = read_float_or_default(self.vars["TF"].get(), 340.15, "原料温度TF")
-            TR = read_float_or_default(self.vars["TR"].get(), 323.15, "レシーバー温度TR")
+            TF = read_float_or_default(self.vars["TF"].get(), celsius_to_kelvin(67.0), "原料温度TF")
+            TR = read_float_or_default(self.vars["TR"].get(), celsius_to_kelvin(50.0), "レシーバー温度TR")
             dP_pipe = read_float_or_default(self.vars["dP_pipe"].get(), 73.0, "配管圧損")
             dP_tray = read_float_or_default(self.vars["dP_tray"].get(), 47.0, "トレー圧損")
             R_mult = read_float_or_default(self.vars["R_mult"].get(), 1.5, "還流倍率")
@@ -1137,17 +1523,30 @@ class DistillationGUI(tk.Tk):
                 d_flow.append(di)
                 b_flow.append(bi)
 
+            t1_mode = "dew" if self.t1_mode_var.get().startswith("露点型") else "bubble"
+            split_mode = "auto" if self.split_mode_var.get().startswith("自動") else "manual"
             res = run_case(
                 case_name, comps, d_flow, b_flow,
                 TF=TF, TR=TR, dP_pipe=dP_pipe, dP_tray=dP_tray,
-                R_mult=R_mult, eta=eta, plot=False, out_dir=self.out_dir,
+                R_mult=R_mult, eta=eta,
+                t1_mode=t1_mode, split_mode=split_mode,
+                legend_outside=bool(self.legend_outside_var.get()),
+                plot=False, out_dir=self.out_dir,
             )
-            res["_distillate_flow"] = list(d_flow)
-            res["_bottoms_flow"] = list(b_flow)
+            res["_distillate_flow"] = list(res["d_flow"])
+            res["_bottoms_flow"] = list(res["b_flow"])
+            if split_mode == "auto":
+                # Show the adjusted split in the input table for traceability.
+                for dv, bv, di, bi in zip(self.d_vars, self.b_vars,
+                                          res["d_flow"], res["b_flow"]):
+                    dv.set(f"{di:.6f}")
+                    bv.set(f"{bi:.6f}")
             self.last_result = res
 
             summary = [
                 f"=== {res['case']} ===",
+                f"塔頂温度T1の解法: {'露点型（資料）' if res['t1_mode'] == 'dew' else '泡点型'}"
+                f" / 分配調整: {'自動（Fenske整合）' if res['split_mode'] == 'auto' else '手動（入力値）'}",
                 f"仕様判定: {'OK' if res['spec_ok'] else 'NG'} "
                 f"(留出プロパン xD={res['xD_C3']:.6f}, 缶出ブタン合計 xB={res['xB_C4tot']:.6f})",
                 "",
@@ -1195,9 +1594,9 @@ class DistillationGUI(tk.Tk):
                 self.diagnostic_tab, make_diagnostic_figure(res), self.diagnostic_canvas
             )
 
-            csv_path = self.out_dir / "design_summary_gui_v3.csv"
+            csv_path = self.out_dir / "design_summary_gui_v4.csv"
             csv_res = {k: v for k, v in res.items()
-                       if k not in ("q_func", "g_func", "mccabe", "kirkbride", "alphas", "_distillate_flow", "_bottoms_flow")}
+                       if k not in ("q_func", "g_func", "mccabe", "kirkbride", "alphas", "_distillate_flow", "_bottoms_flow", "trace", "split_history", "d_flow", "b_flow")}
             csv_res["kirkbride_ratio"] = (res["kirkbride"]["ratio"] if res["kirkbride"] is not None else "N/A")
             csv_res["mccabe_stages"] = (res["mccabe"]["stages"] if res["mccabe"] is not None else "N/A")
             write_header = not csv_path.exists()
