@@ -1,9 +1,10 @@
 import csv
 import math
+import re
 from dataclasses import dataclass
 from pathlib import Path
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import messagebox, ttk, filedialog
 from matplotlib.figure import Figure
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.ticker import AutoMinorLocator
@@ -50,6 +51,106 @@ def celsius_to_kelvin(t_celsius: float) -> float:
 
 def kelvin_to_celsius(t_kelvin: float) -> float:
     return t_kelvin - KELVIN_OFFSET
+
+
+FLOW_UNITS = ("kmol/h", "mol/s", "モル分率[-]")
+
+
+def format_display_number(value: float, digits: int) -> str:
+    """Format a UI number without changing the underlying calculation value."""
+    digits = max(0, min(12, int(digits)))
+    return f"{value:.{digits}f}"
+
+
+def display_component_name(name: str) -> str:
+    """Return a human-readable chemical formula with Unicode subscripts."""
+    replacements = (
+        ("iC4H10", "i-C₄H₁₀"),
+        ("nC4H10", "n-C₄H₁₀"),
+        ("iC5H12", "i-C₅H₁₂"),
+        ("C2H6", "C₂H₆"),
+        ("C3H8", "C₃H₈"),
+    )
+    for old, new in replacements:
+        name = name.replace(old, new)
+    return name
+
+
+def format_display_notation(text: str) -> str:
+    """Convert plain variable spellings to readable Unicode sub/superscripts.
+
+    Tk Text and ttk.Treeview do not interpret LaTeX/MathText. Unicode glyphs
+    therefore provide consistent notation in the native Windows UI.
+    """
+    replacements = (
+        # Longest tokens first to avoid partially replacing a larger symbol.
+        ("N_F,actual", "N₍F,actual₎"), ("N_R/N_S", "N₍R₎/N₍S₎"),
+        ("F_total", "F₍total₎"), ("D_total", "D₍total₎"), ("W_total", "W₍total₎"),
+        ("αF1i", "α₍F1ᵢ₎"),
+        ("xD_i", "x₍Dᵢ₎"), ("xB_i", "x₍Bᵢ₎"),
+        ("x_Di", "x₍Dᵢ₎"), ("x_Wi", "x₍Wᵢ₎"),
+        ("z_Fi", "z₍Fᵢ₎"), ("x_Fi", "x₍Fᵢ₎"), ("y_Fi", "y₍Fᵢ₎"),
+        ("p_Fi", "p₍Fᵢ₎"), ("K_Fi", "K₍Fᵢ₎"),
+        ("zFi", "z₍Fᵢ₎"), ("xFi", "x₍Fᵢ₎"), ("yFi", "y₍Fᵢ₎"),
+        ("alpha_bottom", "α₍bottom₎"), ("alpha_top", "α₍top₎"),
+        ("αbottom", "α₍bottom₎"), ("αtop", "α₍top₎"),
+        ("alpha_av", "αₐᵥ"), ("αav", "αₐᵥ"),
+        ("KFi", "K₍Fᵢ₎"), ("αF1i", "α₍F1ᵢ₎"),
+        ("xq", "x₍q₎"), ("yq", "y₍q₎"),
+        ("p_sat,i", "pₛₐₜ,ᵢ"), ("p_sat", "pₛₐₜ"),
+        ("N_R", "N₍R₎"), ("N_S", "N₍S₎"),
+        ("NF_actual", "N₍F,actual₎"), ("N_actual", "N₍actual₎"),
+        ("T_F", "T₍F₎"), ("T_R", "T₍R₎"), ("T_W", "T₍W₎"),
+        ("P_R", "P₍R₎"), ("P_1", "P₁"), ("P_W", "P₍W₎"), ("P_F", "P₍F₎"),
+        ("ΔP_pipe", "ΔP₍pipe₎"), ("ΔP_tray", "ΔP₍tray₎"),
+        ("R_m", "Rₘ"), ("S_m", "Sₘ"), ("N_mF", "NₘF"), ("N_m", "Nₘ"),
+        ("N_F", "N₍F₎"), ("R_m", "Rₘ"),
+        ("F_i", "Fᵢ"), ("D_i", "Dᵢ"), ("W_i", "Wᵢ"),
+        ("K_i", "Kᵢ"), ("α_i", "αᵢ"),
+        ("T1", "T₁"), ("TF", "T₍F₎"), ("TR", "T₍R₎"), ("TW", "T₍W₎"),
+        ("PR", "P₍R₎"), ("P1", "P₁"), ("PW", "P₍W₎"), ("PF", "P₍F₎"),
+        ("Sm", "Sₘ"), ("NmF", "NₘF"), ("Nm", "Nₘ"),
+        ("NF", "N₍F₎"), ("Rm", "Rₘ"),
+        ("xD", "x₍D₎"), ("xB", "x₍B₎"),
+        ("C2H6", "C₂H₆"), ("C3H8", "C₃H₈"),
+        ("iC4H10", "i-C₄H₁₀"), ("nC4H10", "n-C₄H₁₀"),
+        ("iC5H12", "i-C₅H₁₂"),
+        ("^0.206", "⁰·²⁰⁶"), ("^2", "²"),
+    )
+    for old, new in replacements:
+        text = text.replace(old, new)
+    return text
+
+
+def flow_to_kmol_h(value: float, unit: str, total_kmol_h=None) -> float:
+    """Convert a component flow/rate input to the internal kmol/h basis."""
+    if not math.isfinite(value) or value < 0:
+        raise ValueError("流量・モル分率は0以上の有限値で入力してください。")
+    if unit == "kmol/h":
+        return value
+    if unit == "mol/s":
+        # 1 mol/s = 0.0036 kmol/h.
+        return value * 0.0036
+    if unit == "モル分率[-]":
+        if total_kmol_h is None or not math.isfinite(total_kmol_h) or total_kmol_h <= 0:
+            raise ValueError("モル分率入力には正の全流量[kmol/h]が必要です。")
+        if value > 1.0 + 1e-10:
+            raise ValueError(f"モル分率は1以下で入力してください: {value}")
+        return value * total_kmol_h
+    raise ValueError(f"未対応の流量単位です: {unit}")
+
+
+def kmol_h_to_flow(value: float, unit: str, total_kmol_h=None) -> float:
+    """Convert internal kmol/h to the selected input display basis."""
+    if unit == "kmol/h":
+        return value
+    if unit == "mol/s":
+        return value / 0.0036
+    if unit == "モル分率[-]":
+        if total_kmol_h is None or total_kmol_h <= 0:
+            raise ValueError("モル分率への変換には正の全流量[kmol/h]が必要です。")
+        return value / total_kmol_h
+    raise ValueError(f"未対応の流量単位です: {unit}")
 
 # The default split reproduces the final distillate flow rates printed in the PDF:
 # [0.6, 204.0, 1.0, 0.3, 0.0] kmol/h for the base feed.
@@ -261,6 +362,65 @@ def adjust_split_fenske(comps, d_flow, b_flow, TR, dP_pipe, dP_tray,
             f" max_iter={max_iter}, 最終最大変化量={final_change:.6g}, tol={tol:.6g}"
         )
     return d, b, history
+
+
+def fenske_zero_flow_estimates(comps, distillate_flow, bottoms_flow, Sm,
+                               T_top, T_bottom,
+                               heavy_key_no=HEAVY_KEY_NO,
+                               zero_tol=1e-7):
+    """Estimate trace product flows for non-key components entered as zero.
+
+    For each non-key component i, solve the Fenske split relation against the
+    heavy key while conserving its feed component flow:
+      D_i/W_i = (D_HK/W_HK) * alpha_av(i/HK)**Sm, D_i + W_i = F_i.
+    Flows at or below zero_tol are treated as zero/trace values. These are
+    diagnostic estimates only; they do not overwrite the user's specified
+    product flows or alter the material balance used by run_case.
+    """
+    index = {c.no: i for i, c in enumerate(comps)}
+    if heavy_key_no not in index:
+        return []
+    hk = index[heavy_key_no]
+    d_hk, w_hk = distillate_flow[hk], bottoms_flow[hk]
+    if d_hk <= 0 or w_hk <= 0 or not math.isfinite(Sm) or Sm <= 0:
+        return []
+
+    log_key_ratio = math.log(d_hk) - math.log(w_hk)
+    estimates = []
+    for i, comp in enumerate(comps):
+        if comp.no == heavy_key_no or comp.F <= 0:
+            continue
+        d_i, w_i = distillate_flow[i], bottoms_flow[i]
+        zero_d = d_i <= zero_tol
+        zero_w = w_i <= zero_tol
+        if not (zero_d or zero_w):
+            continue
+
+        alpha_top = psat_kpa(comp, T_top) / psat_kpa(comps[hk], T_top)
+        alpha_bottom = psat_kpa(comp, T_bottom) / psat_kpa(comps[hk], T_bottom)
+        alpha_av = math.sqrt(alpha_top * alpha_bottom)
+        if alpha_av <= 0 or not math.isfinite(alpha_av):
+            continue
+        log_ratio = log_key_ratio + Sm * math.log(alpha_av)
+        # Stable logistic evaluation of D_i/F_i = r/(1+r).
+        if log_ratio >= 0:
+            frac_d = 1.0 / (1.0 + math.exp(-log_ratio))
+        else:
+            ratio = math.exp(log_ratio)
+            frac_d = ratio / (1.0 + ratio)
+        estimated_d = comp.F * frac_d
+        estimated_w = comp.F - estimated_d
+        zero_side = "留出液 D_i" if zero_d else "缶出液 W_i"
+        estimated_flow = estimated_d if zero_d else estimated_w
+        estimates.append({
+            "no": comp.no, "name": comp.name, "zero_side": zero_side,
+            "input_zero_flow": d_i if zero_d else w_i,
+            "estimated_flow": estimated_flow,
+            "estimated_d": estimated_d, "estimated_w": estimated_w,
+            "alpha_av_i_hk": alpha_av, "reference_key_no": heavy_key_no,
+            "Sm": Sm,
+        })
+    return estimates
 
 
 def solve_q_flash(comps, zF, PF, TF):
@@ -640,11 +800,11 @@ def make_mccabe_figure(res, figsize=(7.2, 6.0), legend_outside=None):
                facecolors="white", edgecolors=MONO["black"])
     ax.set_xlim(0.0, 1.0)
     ax.set_ylim(0.0, 1.0)
-    ax.set_xlabel("液相キー成分モル分率 x (C3H8 / (C3H8+n-C4H10))")
+    ax.set_xlabel(r"液相キー成分モル分率 $x$ ($C_3H_8/(C_3H_8+n-C_4H_{10})$)")
     ax.set_ylabel("気相キー成分モル分率 y")
     ax.set_title(
         "McCabe–Thiele法（プロパン／n-ブタン擬二成分近似）\n"
-        f"αav={data['alpha_av']:.4f}, R={res['R']:.4f}, q={res['q']:.4f}"
+        rf"$\alpha_{{av}}={data['alpha_av']:.4f},\ R={res['R']:.4f},\ q={res['q']:.4f}$"
     )
     apply_axes_style(ax)
     # The x/y mole-fraction axes must remain geometrically equal.  This avoids
@@ -757,18 +917,31 @@ def make_diagnostic_figure(res, figsize=(10.0, 4.4), legend_outside=None):
 
 
 def save_plot_files(case_name, res, out_dir):
-    out_dir = Path(out_dir)
+    """Save graph files as real PNGs in the user-selected directory.
+
+    Passing format explicitly prevents backend/temp-file suffix ambiguity and
+    avoids writing into PyInstaller's temporary extraction directory.
+    """
+    out_dir = Path(out_dir).expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
+    safe_case = re.sub(r"[^0-9A-Za-zぁ-んァ-ヶ一-龠._-]+", "_", str(case_name)).strip("._")
+    safe_case = safe_case or "design_case"
     figures = {
         "mccabe": make_mccabe_figure(res),
         "stream_state": make_stream_profile_figure(res),
         "diagnostics": make_diagnostic_figure(res),
     }
     paths = []
-    for suffix, fig in figures.items():
-        path = out_dir / f"{case_name}_{suffix}.png"
-        fig.savefig(path, dpi=300, bbox_inches="tight")
-        paths.append(path)
+    try:
+        for suffix, fig in figures.items():
+            path = out_dir / f"{safe_case}_{suffix}.png"
+            fig.savefig(str(path), format="png", dpi=300, bbox_inches="tight")
+            if not path.is_file() or path.stat().st_size == 0:
+                raise OSError(f"グラフファイルを正常に保存できませんでした: {path}")
+            paths.append(path)
+    finally:
+        for fig in figures.values():
+            fig.clear()
     return paths
 
 def run_case(
@@ -813,7 +986,7 @@ def run_case(
         f"TR={TR:.4f} K ({kelvin_to_celsius(TR):.2f} ℃), "
         f"ΔP_pipe={dP_pipe:g} kPa, ΔP_tray={dP_tray:g} kPa, "
         f"R/Rm={R_mult:g}, η={eta:g}, "
-        f"塔頂温度の解法={'露点型（資料）' if t1_mode == 'dew' else '泡点型'}, "
+        f"塔頂温度の解法={'露点型' if t1_mode == 'dew' else '泡点型'}, "
         f"分配調整={'自動（Fenske整合）' if split_mode == 'auto' else '手動（入力値）'}"
     )
     trace.append(
@@ -926,6 +1099,22 @@ def run_case(
         + "; ".join(f"{k}={v:.4f}" if math.isfinite(v) else f"{k}=—"
                     for k, v in pairs)
     )
+    fenske_zero_estimates = fenske_zero_flow_estimates(
+        comps, d_flow, b_flow, Sm, T1, TW
+    )
+    if fenske_zero_estimates:
+        trace.append("Fenske式から逆算したゼロ流量成分の推算値（実入力は変更しない）:")
+        for estimate in fenske_zero_estimates:
+            trace.append(
+                f"  No.{estimate['no']} {estimate['name']}: "
+                f"{estimate['zero_side']}: 入力={estimate['input_zero_flow']:.8e}, "
+                f"Fenske逆算={estimate['estimated_flow']:.8e} kmol/h "
+                f"(推算 D_i={estimate['estimated_d']:.8e}, "
+                f"W_i={estimate['estimated_w']:.8e}, "
+                f"αav(i/HK)={estimate['alpha_av_i_hk']:.8g})"
+            )
+    else:
+        trace.append("Fenskeゼロ流量推算: 対象成分なし（またはキー成分条件を満たさない）")
 
     # Flash and Underwood.
     q, K, q_func = solve_q_flash(comps, zF, PF, TF)
@@ -935,9 +1124,20 @@ def run_case(
         heavy_key_no=HEAVY_KEY_NO,
     )
     R = R_mult * Rm
+    p_feed_for_flash = [psat_kpa(c, TF) for c in comps]
+    trace.append(f"フラッシュ代表圧力 P_F = (P1 + PW)/2 = {PF:.8f} kPa")
     trace.append(
-        f"フラッシュ: PF={PF:.4f} kPa, TF={TF:.4f} K, "
-        "K_i=[" + ", ".join(f"{v:.6f}" for v in K) + f"], q = {q:.8f}"
+        "原料温度での飽和蒸気圧 p_Fi = p_sat,i(T_F): "
+        + ", ".join(f"{c.name}={p:.8f} kPa" for c, p in zip(comps, p_feed_for_flash))
+    )
+    trace.append(
+        "フラッシュ平衡定数 K_Fi = p_Fi/P_F: "
+        + ", ".join(f"{c.name}={k:.10f}" for c, k in zip(comps, K))
+    )
+    trace.append(
+        f"フラッシュ関数 f(q)=Σ[z_Fi/(q+(1-q)K_Fi)]-1: "
+        f"f(0)={q_func(0.0):.10g}, f(q*)={q_func(q):.10g}, "
+        f"f(1)={q_func(1.0):.10g}（q=1は自明根として除外）, q*={q:.10f}"
     )
     trace.append(
         "Underwood: αF1i=["
@@ -1061,7 +1261,7 @@ def run_case(
         "NmF": NmF, "NF": NF, "NF_actual": NF_actual,
         "kirkbride": kirkbride, "kirkbride_error": kirkbride_error,
         "mccabe": mccabe, "mccabe_error": mccabe_error,
-        "p_receiver": p_receiver, "p_feed": p_feed,
+        "p_receiver": p_receiver, "p_feed": p_feed, "p_Fi": p_feed,
         "p_top": p_top, "p_bottom": p_bottom,
         "alpha_feed": alpha_feed,
         "antoine_warnings": antoine_warnings,
@@ -1070,6 +1270,7 @@ def run_case(
         "d_flow": list(d_flow), "b_flow": list(b_flow),
         "split_history": split_history, "trace": trace,
         "fenske_pairs": "; ".join(f"{k}:{v:.4f}" for k, v in pairs),
+        "fenske_zero_estimates": fenske_zero_estimates,
         "feed_fenske_pairs": "; ".join(f"{k}:{v:.4f}" for k, v in feed_pairs),
         "roots": roots,
         "alphas": alphas,
@@ -1100,7 +1301,7 @@ def format_calculation_report(res, comps):
     lines = []
     lines.append(f"【計算ケース】{res['case']}")
     lines.append(
-        f"塔頂温度T1の解法：{'露点型（資料）Σ P1 xDi/p1i(T1)=1' if res.get('t1_mode', 'dew') == 'dew' else '泡点型 Σ xDi p_i(T1)/P1=1'}"
+        f"塔頂温度T1の解法：{'露点型 Σ P1 xDi/p1i(T1)=1' if res.get('t1_mode', 'dew') == 'dew' else '泡点型 Σ xDi p_i(T1)/P1=1'}"
         f" / 分配調整：{'自動（Fenske整合）' if res.get('split_mode') == 'auto' else '手動（入力値）'}"
     )
     lines.append(
@@ -1120,6 +1321,10 @@ def format_calculation_report(res, comps):
             )
     lines.append("")
     lines.append("[1] 原料・製品の物質収支")
+    units = res.get("input_units", {})
+    if units:
+        lines.append("入力単位：" + ", ".join(f"{key}={units.get(key, 'kmol/h')}" for key in ("F", "D", "W")))
+    lines.append("入力単位はストリーム別に選択可能（kmol/h、mol/s、モル分率[-]）。内部計算はすべてkmol/hに換算。")
     lines.append(f"F = {res['F_tot']:.8f} kmol/h")
     lines.append(f"D = {res['D']:.8f} kmol/h, B = {res['B']:.8f} kmol/h")
     lines.append(f"F - D - B = {res['F_tot'] - res['D'] - res['B']:.3e} kmol/h")
@@ -1163,7 +1368,7 @@ def format_calculation_report(res, comps):
     lines.append(f"PW = P1 + ΔP_tray,total = {res['PW']:.6f} kPa")
     lines.append(f"PF = (P1 + PW)/2 = {res['PF']:.6f} kPa")
     if res.get("t1_mode", "dew") == "dew":
-        lines.append(f"塔頂（露点型・資料）：Σ(P1 xD_i/p_sat,i(T1)) = 1 → T1 = {res['T1']:.6f} K")
+        lines.append(f"塔頂（露点型）：Σ(P1 xD_i/p_sat,i(T1)) = 1 → T1 = {res['T1']:.6f} K")
     else:
         lines.append(f"塔頂（泡点型）：Σ(xD_i p_sat,i(T1))/P1 = 1 → T1 = {res['T1']:.6f} K")
     lines.append(f"塔底：Σ(xB_i p_sat,i(TW))/PW = 1 → TW = {res['TW']:.6f} K")
@@ -1183,13 +1388,49 @@ def format_calculation_report(res, comps):
     lines.append(f"Sm = {res['Sm_2_4']:.8f}; Nm = {res['Nm']:.8f}")
     lines.append("全成分ペアのSm：")
     lines.extend(f"  {pair}" for pair in res['fenske_pairs'].split('; '))
+    lines.append("Fenske式から逆算したゼロ流量成分の推算値（元の入力・物質収支は変更しない）：")
+    if res.get("fenske_zero_estimates"):
+        for estimate in res["fenske_zero_estimates"]:
+            lines.append(
+                f"  No.{estimate['no']} {estimate['name']}: "
+                f"{estimate['zero_side']}: 入力={estimate['input_zero_flow']:.10e} → "
+                f"Fenske逆算={estimate['estimated_flow']:.10e} kmol/h; "
+                f"推算D_i={estimate['estimated_d']:.10e}, "
+                f"推算W_i={estimate['estimated_w']:.10e}; "
+                f"αav(i/HK)={estimate['alpha_av_i_hk']:.10g}"
+            )
+    else:
+        lines.append("  対象成分なし")
+    lines.append("  ※入力流量1e-7 kmol/h以下をゼロ/微小流量として表示。これは診断用推算値であり、製品流量の実入力値を置き換えません。")
     lines.append("")
 
     lines.append("[5] フラッシュ計算")
-    lines.append("xFi = zFi / [q + (1-q)KFi];  ΣxFi = 1")
-    lines.append(f"q = {res['q']:.10f}; FL=qF={res['F_liquid']:.8f} kmol/h")
-    lines.append(f"FV=(1-q)F={res['F_vapor']:.8f} kmol/h")
-    lines.append("成分       zF          KF          xF          yF       液流量      蒸気流量")
+    lines.append("フラッシュ圧力：P_F = (P_1 + P_W)/2")
+    lines.append(f"P_F = ({res['P1']:.8f} + {res['PW']:.8f})/2 = {res['PF']:.8f} kPa")
+    lines.append("各成分の原料温度での飽和蒸気圧：p_Fi = p_sat,i(T_F)")
+    lines.append("成分          p_Fi [kPa]       P_F [kPa]       K_Fi=p_Fi/P_F")
+    for i, c in enumerate(comps):
+        lines.append(
+            f"{c.name:<12} {res['p_Fi'][i]:>14.8f} "
+            f"{res['PF']:>14.8f} {res['K'][i]:>16.10f}"
+        )
+    lines.append("")
+    lines.append("フラッシュ関数：")
+    lines.append("f(q) = Σᵢ z_Fi / [q + (1-q)K_Fi] - 1 = 0")
+    numeric_terms = [
+        f"({res['zF'][i]:.8f})/[q+(1-q)({res['K'][i]:.8f})]"
+        for i in range(len(comps))
+    ]
+    lines.append("数値代入：f(q) = " + " + ".join(numeric_terms) + " - 1")
+    lines.append(
+        f"解：q={res['q']:.10f}; f(0)={res['q_func'](0.0):.10g}; "
+        f"f(q)={res['q_func'](res['q']):.10g}; "
+        f"f(1)={res['q_func'](1.0):.10g}（q=1は自明根のため除外）"
+    )
+    lines.append("x_Fi = z_Fi/[q+(1-q)K_Fi];  Σx_Fi = 1")
+    lines.append(f"F_L=qF={res['F_liquid']:.8f} kmol/h")
+    lines.append(f"F_V=(1-q)F={res['F_vapor']:.8f} kmol/h")
+    lines.append("成分       z_Fi         K_Fi         x_Fi         y_Fi       液流量      蒸気流量")
     for i, c in enumerate(comps):
         lines.append(
             f"{c.name:<9} {res['zF'][i]:>10.7f} {res['K'][i]:>10.6f} "
@@ -1264,20 +1505,468 @@ def format_calculation_report(res, comps):
     return "\n".join(lines)
 
 
+# Excel export helpers -------------------------------------------------------
+EXCEL_SHEET_NAMES = (
+    "設計結果", "流れ・組成", "Antoine・平衡", "Flash計算",
+    "Fenske計算", "Underwood計算", "段数相関", "McCabe-Thiele", "計算過程",
+)
+
+
+def _excel_tables(res, comps):
+    """Create high-precision, presentation-neutral tables for Excel export."""
+    d_flow = list(res.get("d_flow", []))
+    w_flow = list(res.get("b_flow", []))
+    if not d_flow:
+        d_flow = list(res.get("_distillate_flow", []))
+    if not w_flow:
+        w_flow = list(res.get("_bottoms_flow", []))
+
+    def table(title, headers, rows):
+        return {"title": title, "headers": list(headers), "rows": [list(r) for r in rows]}
+
+    overview_rows = [
+        ("ケース名", res.get("case", ""), "", ""),
+        ("原料温度 T_F", res["TF"], "K", ""),
+        ("レシーバー温度 T_R", res["TR"], "K", ""),
+        ("塔頂温度 T_1", res["T1"], "K", res.get("t1_mode", "")),
+        ("塔底温度 T_W", res["TW"], "K", ""),
+        ("レシーバー圧力 P_R", res["PR"], "kPa", ""),
+        ("塔頂圧力 P_1", res["P1"], "kPa", ""),
+        ("フラッシュ代表圧力 P_F", res["PF"], "kPa", ""),
+        ("塔底圧力 P_W", res["PW"], "kPa", ""),
+        ("原料全流量 F", res["F_tot"], "kmol/h", ""),
+        ("留出全流量 D", res["D"], "kmol/h", ""),
+        ("缶出全流量 W", res["B"], "kmol/h", ""),
+        ("フラッシュ液化率 q", res["q"], "-", ""),
+        ("Fenske最小ステップ数 S_m", res["Sm_2_4"], "-", ""),
+        ("Fenske最小理論段数 N_m", res["Nm"], "段", ""),
+        ("Underwood最小還流比 R_m", res["Rm"], "-", ""),
+        ("運転還流比 R", res["R"], "-", ""),
+        ("Gilliland X", res["X"], "-", ""),
+        ("Gilliland Y", res["Y"], "-", ""),
+        ("理論ステップ数 S", res["S"], "段", ""),
+        ("理論段数 N", res["N"], "段", ""),
+        ("実段数", res["N_actual"], "段", "切り上げ"),
+        ("仕様判定", "OK" if res["spec_ok"] else "NG", "", ""),
+        ("塔頂温度解法", res.get("t1_mode", ""), "", "dew=露点 / bubble=泡点"),
+        ("成分分配モード", res.get("split_mode", ""), "", "manual=手動 / auto=Fenske整合"),
+        ("F入力単位", res.get("input_units", {}).get("F", "kmol/h"), "", ""),
+        ("D入力単位", res.get("input_units", {}).get("D", "kmol/h"), "", ""),
+        ("W入力単位", res.get("input_units", {}).get("W", "kmol/h"), "", ""),
+    ]
+    if res.get("NF") is not None:
+        overview_rows.extend([
+            ("Molokanov理論供給段 N_F", res["NF"], "段", ""),
+            ("Molokanov実供給段", res["NF_actual"], "段", "切り上げ"),
+        ])
+    if res.get("kirkbride"):
+        overview_rows.extend([
+            ("Kirkbride N_R/N_S", res["kirkbride"]["ratio"], "-", "経験相関"),
+            ("Kirkbride精留部段数 N_R", res["kirkbride"]["N_rectifying"], "段", "理論値"),
+            ("Kirkbride回収部段数 N_S", res["kirkbride"]["N_stripping"], "段", "理論値"),
+        ])
+    if res.get("mccabe"):
+        overview_rows.append(("McCabe–Thiele作図段数", res["mccabe"]["stages"], "段", "キー2成分の擬二成分近似"))
+
+    streams = [
+        table("流れ状態", ["流れ", "温度 [K]", "圧力 [kPa]", "全流量 [kmol/h]", "相・備考"], [
+            ("原料（フラッシュ前）", res["TF"], res["PF"], res["F_tot"], "気液混合物"),
+            ("原料液（フラッシュ後）", res["TF"], res["PF"], res["F_liquid"], "液相"),
+            ("原料蒸気（フラッシュ後）", res["TF"], res["PF"], res["F_vapor"], "気相"),
+            ("留出液 D", res["TR"], res["PR"], res["D"], "飽和液"),
+            ("缶出液 W", res["TW"], res["PW"], res["B"], "液相"),
+        ]),
+        table("成分別流量・モル分率", ["流れ", "成分No.", "成分", "成分流量 [kmol/h]", "モル分率 [-]"],
+              [row for name, flows, fracs in (
+                  ("原料F", [c.F for c in comps], res["zF"]),
+                  ("原料液L", res["feed_liquid_flow"], res["xF"]),
+                  ("原料蒸気V", res["feed_vapor_flow"], res["yF"]),
+                  ("留出液D", d_flow, res["xD"]),
+                  ("缶出液W", w_flow, res["xB"]),
+              ) for c, flow, frac in zip(comps, flows, fracs)
+                for row in [(name, c.no, c.name, flow, frac)]]),
+    ]
+    estimates = res.get("fenske_zero_estimates", [])
+    streams.append(table("Fenske逆算によるゼロ・微小流量成分（診断値）",
+                         ["成分No.", "成分", "ゼロ入力側", "入力値 [kmol/h]", "逆算流量 [kmol/h]", "推算D_i [kmol/h]", "推算W_i [kmol/h]"],
+                         [(e["no"], e["name"], e["zero_side"], e["input_zero_flow"], e["estimated_flow"], e["estimated_d"], e["estimated_w"]) for e in estimates]
+                         or [(None, "対象成分なし", "", None, None, None, None)]))
+
+    antoine_rows = []
+    for i, c in enumerate(comps):
+        t_range = ANTOINE_T_RANGES.get(c.no, (None, None))
+        antoine_rows.append((c.no, c.name, c.A, c.B, c.C, t_range[0], t_range[1],
+                             res["p_receiver"][i], res["p_feed"][i], res["p_top"][i],
+                             res["p_bottom"][i], res["K"][i], res["alpha_feed"][i]))
+
+    flash_tables = [
+        table("フラッシュ条件", ["項目", "値", "単位"], [
+            ("P_F", res["PF"], "kPa"), ("T_F", res["TF"], "K"),
+            ("q", res["q"], "-"), ("f(0)", res["q_func"](0.0), "-"),
+            ("f(q)", res["q_func"](res["q"]), "-"), ("f(1)", res["q_func"](1.0), "-"),
+            ("F_L=qF", res["F_liquid"], "kmol/h"), ("F_V=(1-q)F", res["F_vapor"], "kmol/h"),
+        ]),
+        table("各成分のフラッシュ状態", ["No.", "成分", "z_Fi [-]", "p_Fi [kPa]", "P_F [kPa]", "K_Fi [-]", "x_Fi [-]", "y_Fi [-]", "液流量 [kmol/h]", "蒸気流量 [kmol/h]"],
+              [(c.no, c.name, res["zF"][i], res["p_Fi"][i], res["PF"], res["K"][i], res["xF"][i], res["yF"][i], res["feed_liquid_flow"][i], res["feed_vapor_flow"][i]) for i, c in enumerate(comps)]),
+        table("フラッシュ関数 f(q) のサンプル", ["q [-]", "f(q) [-]"],
+              [(j / 100.0, res["q_func"](j / 100.0)) for j in range(101)]),
+    ]
+
+    pairs = fenske_all_pairs(comps, d_flow, w_flow, res["T1"], res["TW"])
+    fenske_tables = [
+        table("Fenske計算条件", ["項目", "値", "単位"], [
+            ("キー成分ペア", f"{LIGHT_KEY_NO}-{HEAVY_KEY_NO}", ""),
+            ("T_1", res["T1"], "K"), ("T_W", res["TW"], "K"),
+            ("S_m", res["Sm_2_4"], "-"), ("N_m", res["Nm"], "段"),
+        ]),
+        table("全成分ペアのFenskeステップ数", ["成分ペア", "S_m = N_m + 1 [-]"],
+              [(pair, value if math.isfinite(value) else None) for pair, value in pairs]),
+        table("Fenske逆算によるゼロ・微小流量成分", ["成分No.", "成分", "ゼロ入力側", "入力値 [kmol/h]", "逆算流量 [kmol/h]", "推算D_i [kmol/h]", "推算W_i [kmol/h]", "αav(i/HK) [-]"],
+              [(e["no"], e["name"], e["zero_side"], e["input_zero_flow"], e["estimated_flow"], e["estimated_d"], e["estimated_w"], e["alpha_av_i_hk"]) for e in estimates]
+              or [(None, "対象成分なし", "", None, None, None, None, None)]),
+    ]
+
+    underwood_alpha_rows = [(c.no, c.name, res["alphas"][i], res["zF"][i], res["xD"][i]) for i, c in enumerate(comps)]
+    root_rows = [(i, k, rm) for i, (k, rm) in enumerate(zip(res["roots"], res["Rm_roots"]), 1)]
+    g_rows = []
+    poles = sorted(set(float(a) for a in res["alphas"]))
+    for left, right in zip(poles[:-1], poles[1:]):
+        width = right - left
+        if width <= 1e-8:
+            continue
+        for j in range(1, 41):
+            k = left + width * j / 41.0
+            try:
+                g_val = res["g_func"](k)
+                if math.isfinite(g_val) and abs(g_val) < 1e8:
+                    g_rows.append((k, g_val))
+            except (ValueError, ZeroDivisionError, OverflowError):
+                continue
+    underwood_tables = [
+        table("相対揮発度・組成", ["No.", "成分", "α_F1i [-]", "z_Fi [-]", "x_Di [-]"], underwood_alpha_rows),
+        table("Underwood根と各最小還流比", ["根No.", "k [-]", "Rm(k) [-]"], root_rows),
+        table("g(k)サンプル（極の間のみ）", ["k [-]", "g(k) [-]"], g_rows),
+        table("採用値", ["項目", "値", "単位"], [
+            ("q", res["q"], "-"), ("Rm", res["Rm"], "-"),
+            ("還流倍率", res["R_mult"], "-"), ("R", res["R"], "-"),
+        ]),
+    ]
+
+    stage_rows = [
+        ("X", res["X"], "-"), ("Y", res["Y"], "-"), ("S_m", res["Sm_2_4"], "-"),
+        ("S", res["S"], "段"), ("N", res["N"], "段"), ("η", res["eta"], "-"),
+        ("実段数", res["N_actual"], "段"),
+        ("N_mF", res.get("NmF"), "段"), ("N_F", res.get("NF"), "段"),
+        ("実原料供給段", res.get("NF_actual"), "段"),
+    ]
+    if res.get("kirkbride"):
+        kr = res["kirkbride"]
+        stage_rows.extend([
+            ("Kirkbride括弧内", kr["bracket"], "-"), ("N_R/N_S", kr["ratio"], "-"),
+            ("N_R", kr["N_rectifying"], "段"), ("N_S", kr["N_stripping"], "段"),
+            ("塔頂からの供給段概算", kr["feed_stage_from_top"], "段"),
+        ])
+    else:
+        stage_rows.append(("Kirkbride適用不可理由", res.get("kirkbride_error", ""), ""))
+
+    mt_tables = []
+    mt = res.get("mccabe")
+    if mt:
+        mt_params = [
+            ("xD", mt["xD"], "-"), ("xB", mt["xB"], "-"), ("zF", mt["zF"], "-"),
+            ("αtop", mt["alpha_top"], "-"), ("αbottom", mt["alpha_bottom"], "-"),
+            ("αav", mt["alpha_av"], "-"), ("m_rect", mt["m_rect"], "-"),
+            ("b_rect", mt["b_rect"], "-"), ("m_strip", mt["m_strip"], "-"),
+            ("b_strip", mt["b_strip"], "-"), ("xq", mt["xq"], "-"),
+            ("yq", mt["yq"], "-"), ("階段段数", mt["stages"], "段"),
+        ]
+        mt_tables.append(table("McCabe–Thieleパラメータ", ["項目", "値", "単位"], mt_params))
+        alpha = mt["alpha_av"]
+        eq_rows = []
+        rect_rows = []
+        strip_rows = []
+        qline_rows = []
+        for j in range(101):
+            x = j / 100.0
+            y_eq = alpha * x / (1.0 + (alpha - 1.0) * x)
+            eq_rows.append((x, y_eq))
+            if x <= mt["xq"]:
+                rect_rows.append((x, mt["m_rect"] * x + mt["b_rect"]))
+            if x >= mt["xB"] and x <= mt["xq"]:
+                strip_rows.append((x, mt["m_strip"] * x + mt["b_strip"]))
+            ql = mt["qline"]
+            if ql["vertical"]:
+                qline_rows.append((ql["x"], x))
+            else:
+                qline_rows.append((x, ql["m"] * x + ql["b"]))
+        mt_tables.extend([
+            table("気液平衡曲線 x-y", ["x [-]", "y_eq [-]"], eq_rows),
+            table("精留部操作線", ["x [-]", "y [-]"], rect_rows),
+            table("回収部操作線", ["x [-]", "y [-]"], strip_rows),
+            table("q線（x-y座標。q=1はx一定）", ["x [-]", "y [-]"], qline_rows),
+            table("階段作図座標", ["点No.", "x [-]", "y [-]"], [(i, x, y) for i, (x, y) in enumerate(zip(mt["step_x"], mt["step_y"]))]),
+        ])
+    else:
+        mt_tables.append(table("McCabe–Thiele", ["状態", "理由"], [("作図不可", res.get("mccabe_error", ""))]))
+
+    variable_rows = [
+        ("F_i, D_i, W_i", "各成分の原料・留出・缶出流量", "kmol/h"),
+        ("F, D, W", "各ストリームの全流量", "kmol/h"),
+        ("z_Fi, x_Di, x_Wi", "原料・留出・缶出モル分率", "-"),
+        ("T_F, T_R, T_1, T_W", "原料・レシーバー・塔頂・塔底温度", "K"),
+        ("P_R, P_1, P_F, P_W", "レシーバー・塔頂・原料代表・塔底圧力", "kPa"),
+        ("p_Fi", "原料温度における成分iの飽和蒸気圧", "kPa"),
+        ("K_Fi", "フラッシュ平衡定数 p_Fi/P_F", "-"),
+        ("q", "原料液化率", "-"), ("f(q)", "フラッシュ関数", "-"),
+        ("α_F1i", "原料温度での基準成分1に対する相対揮発度", "-"),
+        ("k", "Underwood方程式の根", "-"), ("R_m, R", "最小還流比・運転還流比", "-"),
+        ("S_m, N_m", "最小ステップ数・最小理論段数", "-"),
+        ("X, Y, S, N", "Gilliland/Molokanov相関の変数と段数", "- / 段"),
+        ("N_R, N_S", "Kirkbride精留部・回収部理論段数", "段"),
+        ("x, y", "McCabe–Thieleキー成分の液相・気相モル分率", "-"),
+    ]
+
+    report = format_calculation_report(res, comps)
+    return [
+        ("設計結果", [table("設計条件・主要結果", ["項目", "値", "単位", "備考"], overview_rows)]),
+        ("流れ・組成", streams),
+        ("Antoine・平衡", [table("Antoine係数・蒸気圧・平衡定数", ["No.", "成分", "A", "B", "C", "適用下限 [K]", "適用上限 [K]", "p(TR) [kPa]", "p(TF) [kPa]", "p(T1) [kPa]", "p(TW) [kPa]", "K_Fi [-]", "α_F1i [-]"], antoine_rows)]),
+        ("Flash計算", flash_tables),
+        ("Fenske計算", fenske_tables),
+        ("Underwood計算", underwood_tables),
+        ("段数相関", [table("Gilliland・Molokanov・Kirkbride", ["項目", "値", "単位"], stage_rows)]),
+        ("McCabe-Thiele", mt_tables),
+        ("計算過程", [table("計算過程・式と数値代入", ["No.", "計算過程"], [(i, line) for i, line in enumerate(report.splitlines(), 1)])]),
+        ("変数・単位", [table("主な変数と単位", ["記号", "定義・用途", "単位"], variable_rows)]),
+    ]
+
+
+def _require_openpyxl():
+    try:
+        import openpyxl  # noqa: F401
+        return openpyxl
+    except ImportError as exc:
+        raise RuntimeError(
+            "Excel出力にはopenpyxlが必要です。次のコマンドでインストールしてください:\n"
+            "python -m pip install openpyxl"
+        ) from exc
+
+
+def export_new_excel(res, comps, output_path, display_digits=4):
+    """Create a formatted multi-sheet XLSX with full-precision numeric values."""
+    openpyxl = _require_openpyxl()
+    from openpyxl.styles import Font, PatternFill, Border, Side, Alignment
+    from openpyxl.utils import get_column_letter
+
+    wb = openpyxl.Workbook()
+    default = wb.active
+    wb.remove(default)
+    navy = "17365D"
+    blue = "D9EAF7"
+    light = "F3F6FA"
+    thin = Side(style="thin", color="D5DCE5")
+    digits = max(0, min(12, int(display_digits)))
+    number_format = "0" if digits == 0 else "0." + "0" * digits
+    scientific_format = "0.00E+00"
+
+    for sheet_name, tables in _excel_tables(res, comps):
+        ws = wb.create_sheet(sheet_name)
+        ws.sheet_view.showGridLines = False
+        max_cols = max((len(t["headers"]) for t in tables), default=4)
+        ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=max_cols)
+        title = ws.cell(1, 1, f"DISTILLATION DESIGNER | {sheet_name} | {res.get('case', '')}")
+        title.font = Font(name="Yu Gothic", size=15, bold=True, color="FFFFFF")
+        title.fill = PatternFill("solid", fgColor=navy)
+        title.alignment = Alignment(vertical="center")
+        ws.row_dimensions[1].height = 28
+        row = 3
+        table_no = 0
+        for block in tables:
+            table_no += 1
+            width = max(1, len(block["headers"]))
+            ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=width)
+            h = ws.cell(row, 1, block["title"])
+            h.font = Font(name="Yu Gothic", size=11, bold=True, color="FFFFFF")
+            h.fill = PatternFill("solid", fgColor="4472C4")
+            h.alignment = Alignment(vertical="center")
+            row += 1
+            for col, value in enumerate(block["headers"], 1):
+                cell = ws.cell(row, col, value)
+                cell.font = Font(name="Yu Gothic", bold=True, color="17365D")
+                cell.fill = PatternFill("solid", fgColor=blue)
+                cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+                cell.border = Border(bottom=thin)
+            header_row = row
+            row += 1
+            for record in block["rows"]:
+                for col, value in enumerate(record, 1):
+                    cell = ws.cell(row, col, value)
+                    cell.font = Font(name="Yu Gothic", size=10)
+                    cell.alignment = Alignment(vertical="top", wrap_text=True)
+                    cell.border = Border(bottom=Side(style="hair", color="E5EAF0"))
+                    if isinstance(value, (int, float)) and not isinstance(value, bool):
+                        cell.number_format = scientific_format if value != 0 and abs(value) < 1e-6 else number_format
+                if (row - header_row) % 2 == 0:
+                    for col in range(1, width + 1):
+                        ws.cell(row, col).fill = PatternFill("solid", fgColor=light)
+                row += 1
+            if block["rows"] and width >= 2:
+                ref = f"A{header_row}:{get_column_letter(width)}{row - 1}"
+                # Add filters only to data tables with unique, non-empty headers.
+                if len(set(str(x) for x in block["headers"])) == len(block["headers"]):
+                    ws.auto_filter.ref = ref
+            row += 2
+        ws.freeze_panes = "A4"
+        for col in range(1, ws.max_column + 1):
+            values = [len(str(ws.cell(r, col).value or "")) for r in range(1, ws.max_row + 1)]
+            width = max(10, min(38, max(values, default=10) + 2))
+            ws.column_dimensions[get_column_letter(col)].width = width
+        ws.sheet_properties.pageSetUpPr.fitToPage = True
+        ws.page_setup.fitToWidth = 1
+        ws.page_setup.fitToHeight = 0
+        ws.sheet_properties.outlinePr.summaryBelow = True
+
+    wb.properties.title = "DISTILLATION DESIGNER 設計計算結果"
+    wb.properties.subject = "多成分蒸留塔 設計計算・可視化"
+    wb.properties.creator = "DISTILLATION DESIGNER"
+    wb.save(output_path)
+    return Path(output_path)
+
+
+def _template_report_rows(res, comps):
+    """Flatten all export sheets into a single vertically stacked template report."""
+    output = []
+    for sheet_name, tables in _excel_tables(res, comps):
+        output.append((f"【{sheet_name}】",))
+        for block in tables:
+            output.append((block["title"],))
+            output.append(tuple(block["headers"]))
+            output.extend(tuple(row) for row in block["rows"])
+            output.append(())
+        output.append(())
+    return output
+
+
+def export_to_excel_template(template_path, output_path, sheet_name, start_cell, res, comps,
+                             display_digits=4, confirm_overwrite=None):
+    """Write a structured report block into a selected sheet of an existing template.
+
+    The source template is never modified; output_path must be a different file.
+    Existing cells outside the report block and all original formatting remain intact.
+    """
+    openpyxl = _require_openpyxl()
+    from openpyxl.styles import Font, PatternFill, Alignment
+    from openpyxl.utils.cell import coordinate_from_string, column_index_from_string, get_column_letter
+    from pathlib import Path as _Path
+
+    template_path = _Path(template_path).expanduser().resolve()
+    output_path = _Path(output_path).expanduser().resolve()
+    if template_path == output_path:
+        raise ValueError("テンプレート原本を上書きしないでください。別名の保存先を指定してください。")
+    keep_vba = template_path.suffix.lower() == ".xlsm"
+    wb = openpyxl.load_workbook(template_path, keep_vba=keep_vba)
+    if sheet_name not in wb.sheetnames:
+        raise ValueError(f"指定シートが見つかりません: {sheet_name}")
+    ws = wb[sheet_name]
+    col_letters, start_row = coordinate_from_string(start_cell.upper())
+    start_col = column_index_from_string(col_letters)
+    rows = _template_report_rows(res, comps)
+    max_width = max((len(r) for r in rows), default=1)
+    max_row = start_row + len(rows) - 1
+    max_col = start_col + max_width - 1
+
+    # Writing into any merged range can cause a read-only cell error or disturb
+    # the template layout, so fail clearly instead of partially modifying it.
+    for merged in ws.merged_cells.ranges:
+        if not (merged.max_row < start_row or merged.min_row > max_row
+                or merged.max_col < start_col or merged.min_col > max_col):
+            raise ValueError(
+                f"書き込み範囲が結合セル {merged} と重なっています。"
+                "結合セルと重ならない開始セルを指定してください。"
+            )
+
+    occupied = []
+    for row in ws.iter_rows(min_row=start_row, max_row=max_row,
+                            min_col=start_col, max_col=max_col):
+        for cell in row:
+            if cell.value not in (None, ""):
+                occupied.append(cell.coordinate)
+                if len(occupied) >= 5:
+                    break
+        if len(occupied) >= 5:
+            break
+    if occupied and confirm_overwrite and not confirm_overwrite(occupied, max_row, max_col):
+        return None
+
+    section_fill = PatternFill("solid", fgColor="17365D")
+    table_fill = PatternFill("solid", fgColor="D9EAF7")
+    digits = max(0, min(12, int(display_digits)))
+    number_format = "0" if digits == 0 else "0." + "0" * digits
+    for r_offset, record in enumerate(rows):
+        excel_row = start_row + r_offset
+        for c_offset, value in enumerate(record):
+            cell = ws.cell(excel_row, start_col + c_offset, value)
+            # Keep existing template styles. Only add unobtrusive formatting to empty/default cells.
+            if value is not None and cell.style_id == 0:
+                if len(record) == 1 and isinstance(value, str) and value.startswith("【"):
+                    cell.font = Font(bold=True, color="FFFFFF")
+                    cell.fill = section_fill
+                elif len(record) == 1:
+                    cell.font = Font(bold=True, color="1F1F1F")
+                elif r_offset > 0 and len(record) > 1 and all(isinstance(v, str) for v in record):
+                    cell.fill = table_fill
+                    cell.font = Font(bold=True, color="17365D")
+                cell.alignment = Alignment(vertical="top", wrap_text=True)
+            if (isinstance(value, (float, int)) and not isinstance(value, bool)
+                    and cell.number_format == "General"):
+                cell.number_format = ("0.00E+00" if value != 0 and abs(value) < 1e-6
+                                     else number_format)
+    # Width changes are intentionally not made in template mode to preserve its layout.
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(output_path)
+    return output_path
+
+
 class DistillationGUI(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("多成分蒸留塔 設計ツール (設計計算・可視化版)")
+        self.title("DISTILLATION DESIGNER")
         self.geometry("1180x900")
         self.minsize(960, 720)
         self.out_dir = Path(__file__).resolve().parent
+        # Never use PyInstaller's _MEIPASS extraction directory for user output.
+        self.graph_save_dir = Path.home() / "Documents" / "DISTILLATION DESIGNER"
         self.last_result = None
+        self.last_comps = None
+        # Exact internally calculated D/W flows paired with their rounded UI text.
+        self._auto_split_cache = {}
         self._build_ui()
 
     def _build_ui(self):
         pad = {"padx": 6, "pady": 4}
 
-        cond = ttk.LabelFrame(self, text="運転条件（空白は既定値）")
+        # Put operating conditions on their own notebook page so the entire
+        # window can be devoted to one logical view at a time.
+        self.notebook = ttk.Notebook(self)
+        self.notebook.pack(fill="both", expand=True, padx=10, pady=8)
+        self.conditions_tab = ttk.Frame(self.notebook)
+        self.summary_tab = ttk.Frame(self.notebook)
+        self.process_tab = ttk.Frame(self.notebook)
+        self.stream_tab = ttk.Frame(self.notebook)
+        self.mccabe_tab = ttk.Frame(self.notebook)
+        self.profile_tab = ttk.Frame(self.notebook)
+        self.diagnostic_tab = ttk.Frame(self.notebook)
+        self.variables_tab = ttk.Frame(self.notebook)
+        self.notebook.add(self.conditions_tab, text="運転条件")
+        self.notebook.add(self.summary_tab, text="設計結果")
+        self.notebook.add(self.process_tab, text="計算過程（式・数値）")
+        self.notebook.add(self.stream_tab, text="流れ・組成")
+        self.notebook.add(self.mccabe_tab, text="McCabe–Thiele図")
+        self.notebook.add(self.profile_tab, text="温度・圧力（第二軸）")
+        self.notebook.add(self.diagnostic_tab, text="計算診断グラフ")
+        self.notebook.add(self.variables_tab, text="変数・単位一覧")
+
+        cond = ttk.LabelFrame(self.conditions_tab, text="運転条件（空白は既定値）")
         cond.pack(fill="x", padx=10, pady=7)
         self.vars = {
             "case": tk.StringVar(value="BaseCase"),
@@ -1303,14 +1992,15 @@ class DistillationGUI(tk.Tk):
         for col in range(4):
             cond.columnconfigure(col, weight=1)
 
-        opt = ttk.LabelFrame(self, text="計算・表示オプション")
+        opt = ttk.LabelFrame(self.conditions_tab, text="計算・表示オプション")
         opt.pack(fill="x", padx=10, pady=6)
-        self.t1_mode_var = tk.StringVar(value="露点型（資料）")
+        self.t1_mode_var = tk.StringVar(value="露点型")
         self.split_mode_var = tk.StringVar(value="手動（入力値）")
         self.legend_outside_var = tk.BooleanVar(value=True)
+        self.display_digits_var = tk.IntVar(value=4)
         ttk.Label(opt, text="塔頂温度T1の解法").grid(row=0, column=0, sticky="w", **pad)
         ttk.Combobox(opt, textvariable=self.t1_mode_var, state="readonly",
-                     values=["露点型（資料）", "泡点型"], width=16).grid(
+                     values=["露点型", "泡点型"], width=16).grid(
             row=1, column=0, sticky="ew", **pad)
         ttk.Label(opt, text="成分分配の調整").grid(row=0, column=1, sticky="w", **pad)
         ttk.Combobox(opt, textvariable=self.split_mode_var, state="readonly",
@@ -1319,58 +2009,99 @@ class DistillationGUI(tk.Tk):
         ttk.Checkbutton(opt, text="凡例をプロット領域の外に表示",
                         variable=self.legend_outside_var).grid(
             row=1, column=2, sticky="w", **pad)
-        ttk.Label(opt, text="グラフはモノクロ表示（線種・マーカーで区別）").grid(
-            row=1, column=3, sticky="w", **pad)
+        ttk.Label(opt, text="流量・モル分率の表示小数桁数").grid(
+            row=0, column=3, sticky="w", **pad)
+        digits_spin = ttk.Spinbox(
+            opt, from_=0, to=12, increment=1, width=6,
+            textvariable=self.display_digits_var, command=self._on_display_digits_changed
+        )
+        digits_spin.grid(row=1, column=3, sticky="w", **pad)
+        digits_spin.bind("<FocusOut>", self._on_display_digits_changed)
+        digits_spin.bind("<Return>", self._on_display_digits_changed)
+        self.display_digits_var.trace_add("write", self._on_display_digits_changed)
         for col in range(4):
             opt.columnconfigure(col, weight=1)
 
-        tbl = ttk.LabelFrame(self, text="成分流量 [kmol/h]（留出・缶出は空白で自動計算）")
+        tbl = ttk.LabelFrame(self.conditions_tab, text="成分流量入力（内部計算単位はkmol/h）")
         tbl.pack(fill="x", padx=10, pady=6)
-        headers = ["No", "成分", "流入 F", "留出 d", "缶出 b"]
-        for c_idx, header in enumerate(headers):
-            ttk.Label(tbl, text=header, font=("TkDefaultFont", 9, "bold")).grid(
-                row=0, column=c_idx, **pad
-            )
+        self.flow_units = {key: tk.StringVar(value="kmol/h") for key in ("F", "D", "W")}
+        self._last_flow_units = {key: "kmol/h" for key in ("F", "D", "W")}
+        self.total_vars = {
+            "F": tk.StringVar(value=f"{sum(c.F for c in BASE_COMPS):.6f}"),
+            "D": tk.StringVar(value="205.900000"),
+            "W": tk.StringVar(value="109.700000"),
+        }
+        self.total_entries = {}
         self.f_vars, self.d_vars, self.b_vars = [], [], []
+        self.flow_header_labels = {}
+
+        unit_frame = ttk.Frame(tbl)
+        unit_frame.grid(row=0, column=0, columnspan=5, sticky="ew", padx=4, pady=4)
+        stream_specs = (("F", "原料 F"), ("D", "留出液 D"), ("W", "缶出液 W"))
+        for col, (key, label) in enumerate(stream_specs):
+            block = ttk.LabelFrame(unit_frame, text=label)
+            block.grid(row=0, column=col, sticky="ew", padx=4, pady=2)
+            ttk.Label(block, text="各成分の入力単位").grid(row=0, column=0, sticky="w", padx=4, pady=2)
+            combo = ttk.Combobox(block, textvariable=self.flow_units[key],
+                                 state="readonly", values=FLOW_UNITS, width=13)
+            combo.grid(row=1, column=0, sticky="ew", padx=4, pady=2)
+            combo.bind("<<ComboboxSelected>>",
+                       lambda event, stream=key: self._on_flow_unit_changed(stream))
+            ttk.Label(block, text="全流量[kmol/h]（モル分率入力時）").grid(
+                row=2, column=0, sticky="w", padx=4, pady=(4, 0)
+            )
+            total_entry = ttk.Entry(block, textvariable=self.total_vars[key], width=16)
+            total_entry.grid(row=3, column=0, sticky="ew", padx=4, pady=2)
+            self.total_entries[key] = total_entry
+            block.columnconfigure(0, weight=1)
+            unit_frame.columnconfigure(col, weight=1)
+
+        ttk.Label(tbl, text="No", font=("TkDefaultFont", 9, "bold")).grid(row=1, column=0, **pad)
+        ttk.Label(tbl, text="成分", font=("TkDefaultFont", 9, "bold")).grid(row=1, column=1, **pad)
+        for col, key in enumerate(("F", "D", "W"), start=2):
+            label = ttk.Label(tbl, text=f"{format_display_notation(key + '_i')} [{self.flow_units[key].get()}]",
+                              font=("TkDefaultFont", 9, "bold"))
+            label.grid(row=1, column=col, **pad)
+            self.flow_header_labels[key] = label
+
         for i, comp in enumerate(BASE_COMPS):
-            row = i + 1
+            row = i + 2
             ttk.Label(tbl, text=str(comp.no)).grid(row=row, column=0, **pad)
-            ttk.Label(tbl, text=comp.name).grid(row=row, column=1, **pad)
+            ttk.Label(tbl, text=display_component_name(comp.name)).grid(row=row, column=1, **pad)
             fv = tk.StringVar(value=str(comp.F))
             dv = tk.StringVar(value="")
-            bv = tk.StringVar(value="")
+            wv = tk.StringVar(value="")
             ttk.Entry(tbl, textvariable=fv, width=14).grid(row=row, column=2, **pad)
             ttk.Entry(tbl, textvariable=dv, width=14).grid(row=row, column=3, **pad)
-            ttk.Entry(tbl, textvariable=bv, width=14).grid(row=row, column=4, **pad)
+            ttk.Entry(tbl, textvariable=wv, width=14).grid(row=row, column=4, **pad)
             self.f_vars.append(fv)
             self.d_vars.append(dv)
-            self.b_vars.append(bv)
+            self.b_vars.append(wv)
+        self._update_total_entry_states()
 
-        buttons = ttk.Frame(self)
+        buttons = ttk.Frame(self.conditions_tab)
         buttons.pack(fill="x", padx=10, pady=3)
         ttk.Button(buttons, text="計算実行", command=lambda: self.execute(save_graphs=False)).pack(side="left", padx=4)
         ttk.Button(buttons, text="計算＋グラフ保存", command=lambda: self.execute(save_graphs=True)).pack(side="left", padx=4)
         ttk.Button(buttons, text="留出/缶出をクリア", command=self.clear_db).pack(side="left", padx=4)
+        ttk.Button(buttons, text="グラフ保存先を選択", command=self.select_graph_save_dir).pack(side="left", padx=4)
+        self.graph_save_dir_label = ttk.Label(
+            buttons, text=f"保存先: {self.graph_save_dir}", anchor="w"
+        )
+        self.graph_save_dir_label.pack(side="left", padx=8, fill="x", expand=True)
 
-        self.notebook = ttk.Notebook(self)
-        self.notebook.pack(fill="both", expand=True, padx=10, pady=8)
-
-        self.summary_tab = ttk.Frame(self.notebook)
-        self.process_tab = ttk.Frame(self.notebook)
-        self.stream_tab = ttk.Frame(self.notebook)
-        self.mccabe_tab = ttk.Frame(self.notebook)
-        self.profile_tab = ttk.Frame(self.notebook)
-        self.diagnostic_tab = ttk.Frame(self.notebook)
-        self.notebook.add(self.summary_tab, text="設計結果")
-        self.notebook.add(self.process_tab, text="計算過程（式・数値）")
-        self.notebook.add(self.stream_tab, text="流れ・組成")
-        self.notebook.add(self.mccabe_tab, text="McCabe–Thiele図")
-        self.notebook.add(self.profile_tab, text="温度・圧力（第二軸）")
-        self.notebook.add(self.diagnostic_tab, text="計算診断グラフ")
+        excel_buttons = ttk.Frame(self.conditions_tab)
+        excel_buttons.pack(fill="x", padx=10, pady=(2, 8))
+        ttk.Button(excel_buttons, text="Excel出力（新規ブック）",
+                   command=self.export_excel_new).pack(side="left", padx=4)
+        ttk.Button(excel_buttons, text="Excel出力（既存テンプレート）",
+                   command=self.export_excel_template).pack(side="left", padx=4)
+        ttk.Label(excel_buttons, text="※計算実行後に使用できます。", foreground="#666666").pack(side="left", padx=8)
 
         self.summary_text = self._make_text(self.summary_tab)
         self.process_text = self._make_text(self.process_tab)
         self._build_stream_tables()
+        self._build_variable_table()
         self.mccabe_canvas = None
         self.profile_canvas = None
         self.diagnostic_canvas = None
@@ -1387,6 +2118,167 @@ class DistillationGUI(tk.Tk):
         widget.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
         return widget
+
+    def _update_total_entry_states(self):
+        for key, entry in self.total_entries.items():
+            entry.configure(state=("normal" if self.flow_units[key].get() == "モル分率[-]" else "disabled"))
+
+    def _on_flow_unit_changed(self, stream):
+        """Preserve entered physical values when changing a stream's input unit."""
+        old_unit = self._last_flow_units[stream]
+        new_unit = self.flow_units[stream].get()
+        if old_unit == new_unit:
+            self._update_total_entry_states()
+            return
+        entries = {"F": self.f_vars, "D": self.d_vars, "W": self.b_vars}[stream]
+        total = read_float_or_default(self.total_vars[stream].get(), 0.0, f"{stream}全流量")
+        raw_values = [parse_opt_float(variable.get()) for variable in entries]
+        cached = self._auto_split_cache.get(stream)
+        if (cached and cached["unit"] == old_unit
+                and [variable.get() for variable in entries] == cached["display"]):
+            exact_flows = list(cached["flows"])
+            if old_unit == "モル分率[-]":
+                cached_total = float(cached.get("total_display") or 0.0)
+                entered_total = read_float_or_default(
+                    self.total_vars[stream].get(), 0.0, f"{stream}全流量"
+                )
+                if cached_total <= 0 or entered_total <= 0:
+                    messagebox.showwarning("単位変更", "モル分率入力の全流量は正の値にしてください。")
+                    self.flow_units[stream].set(old_unit)
+                    self._update_total_entry_states()
+                    return
+                exact_flows = [value / cached_total * entered_total for value in exact_flows]
+            exact_total = sum(exact_flows)
+            if new_unit == "モル分率[-]":
+                if exact_total <= 0:
+                    messagebox.showwarning("単位変更", "全流量が0の列はモル分率へ変換できません。")
+                    self.flow_units[stream].set(old_unit)
+                    self._update_total_entry_states()
+                    return
+                self.total_vars[stream].set(f"{exact_total:.15g}")
+            digits = self._get_display_digits()
+            converted = [
+                format_display_number(
+                    kmol_h_to_flow(value, new_unit,
+                                   exact_total if new_unit == "モル分率[-]" else None),
+                    digits,
+                )
+                for value in exact_flows
+            ]
+            for variable, value in zip(entries, converted):
+                variable.set(value)
+            self._auto_split_cache[stream] = {
+                "flows": exact_flows, "unit": new_unit, "display": list(converted),
+                "total_display": (self.total_vars[stream].get()
+                                  if new_unit == "モル分率[-]" else None),
+            }
+            self._last_flow_units[stream] = new_unit
+            self.flow_header_labels[stream].configure(
+                text=f"{format_display_notation(stream + '_i')} [{new_unit}]"
+            )
+            self._update_total_entry_states()
+            return
+        if new_unit == "モル分率[-]" and old_unit != "モル分率[-]":
+            populated = [value is not None for value in raw_values]
+            if any(populated) and not all(populated):
+                messagebox.showwarning(
+                    "単位変更",
+                    f"{stream}列に一部だけ入力があります。モル分率へ変換する場合は、"
+                    "全成分を入力するか、いったん列をすべて空欄にしてください。"
+                )
+                self.flow_units[stream].set(old_unit)
+                self._update_total_entry_states()
+                return
+            if all(populated):
+                total = sum(flow_to_kmol_h(value, old_unit) for value in raw_values)
+                if total <= 0:
+                    messagebox.showwarning("単位変更", "全流量が0の列はモル分率へ変換できません。")
+                    self.flow_units[stream].set(old_unit)
+                    self._update_total_entry_states()
+                    return
+                self.total_vars[stream].set(f"{total:.15g}")
+        converted = []
+        for raw in raw_values:
+            if raw is None:
+                converted.append(None)
+                continue
+            kmol_h = flow_to_kmol_h(raw, old_unit, total if old_unit == "モル分率[-]" else None)
+            converted.append(kmol_h_to_flow(kmol_h, new_unit, total if new_unit == "モル分率[-]" else None))
+        for variable, value in zip(entries, converted):
+            variable.set("" if value is None else f"{value:.15g}")
+        self._last_flow_units[stream] = new_unit
+        self.flow_header_labels[stream].configure(
+            text=f"{format_display_notation(stream + '_i')} [{new_unit}]"
+        )
+        self._update_total_entry_states()
+
+    def _build_variable_table(self):
+        frame = ttk.Frame(self.variables_tab)
+        frame.pack(fill="both", expand=True, padx=8, pady=8)
+        cols = ("symbol", "meaning", "definition", "unit")
+        tree = ttk.Treeview(frame, columns=cols, show="headings")
+        headers = {
+            "symbol": "記号", "meaning": "名称",
+            "definition": "定義・用途", "unit": "単位",
+        }
+        widths = {"symbol": 125, "meaning": 190, "definition": 520, "unit": 120}
+        for col in cols:
+            tree.heading(col, text=headers[col])
+            tree.column(col, width=widths[col], anchor="w", stretch=(col == "definition"))
+        rows = [
+            ("F", "原料全流量", "原料中の全成分流量の合計", "kmol/h"),
+            ("D", "留出液全流量", "留出液中の全成分流量の合計", "kmol/h"),
+            ("W", "缶出液全流量", "缶出液中の全成分流量の合計", "kmol/h"),
+            ("F_i", "原料成分流量", "成分iの原料流量。内部計算の基準単位", "kmol/h"),
+            ("D_i", "留出成分流量", "成分iの留出流量", "kmol/h"),
+            ("W_i", "缶出成分流量", "成分iの缶出流量", "kmol/h"),
+            ("各成分入力", "F_i・D_i・W_iの入力値", "ストリーム別に単位選択。内部計算前にkmol/hへ換算", "kmol/h / mol/s / -"),
+            ("F_total,D_total,W_total", "分率入力時の全流量", "モル分率[-]で入力する場合の基準全流量", "kmol/h"),
+            ("z_Fi", "原料モル分率", "F_i/F", "-"),
+            ("x_Di", "留出液モル分率", "D_i/D", "-"),
+            ("x_Wi", "缶出液モル分率", "W_i/W", "-"),
+            ("x_Fi", "フラッシュ後液相モル分率", "q=0のケースを除き z_Fi/[q+(1-q)K_i]", "-"),
+            ("y_Fi", "フラッシュ後気相モル分率", "K_i x_Fi", "-"),
+            ("T_F", "原料温度", "原料フラッシュ温度", "K"),
+            ("T_R", "レシーバー温度", "留出液を飽和液とする温度", "K"),
+            ("T_1", "塔頂温度", "選択した露点型または泡点型の平衡温度", "K"),
+            ("T_W", "塔底温度", "缶出液の泡点温度", "K"),
+            ("P_R", "レシーバー圧力", "Σ x_Di p_sat,i(T_R)", "kPa"),
+            ("P_1", "塔頂圧力", "P_R + 留出配管圧力損失", "kPa"),
+            ("P_F", "原料段代表圧力", "(P_1+P_W)/2", "kPa"),
+            ("P_W", "塔底圧力", "P_1 + 全トレー圧力損失", "kPa"),
+            ("ΔP_pipe", "留出配管圧力損失", "レシーバーから塔頂までの圧力損失", "kPa"),
+            ("ΔP_tray", "全トレー圧力損失", "塔頂から塔底までの合計圧力損失", "kPa"),
+            ("p_sat,i", "飽和蒸気圧", "Antoine式で算出する成分iの蒸気圧", "kPa"),
+            ("p_Fi", "原料温度での成分蒸気圧", "p_Fi=p_sat,i(T_F)。フラッシュK_Fiの分子", "kPa"),
+            ("A_i, B_i, C_i", "Antoine係数", "ln(p[Pa])=A_i-B_i/(C_i+T[K])", "A_i:[-], B_i,C_i:[K]"),
+            ("K_i", "気液平衡定数", "p_sat,i/P_F（Raoult近似）", "-"),
+            ("α_i", "相対揮発度", "キー成分または基準成分に対する揮発度比", "-"),
+            ("q", "原料液化率", "原料中の液相流量/原料全流量", "-"),
+            ("f(q)", "フラッシュ関数", "Σ z_Fi/[q+(1-q)K_Fi]-1。非自明根から液化率qを求める", "-"),
+            ("k", "Underwood根", "Underwood方程式の解", "-"),
+            ("R_m", "最小還流比", "Underwood法で求める最小還流比", "-"),
+            ("R", "還流比", "R=(R/R_m)×R_m", "-"),
+            ("R/R_m", "還流倍率", "運転還流比と最小還流比の比", "-"),
+            ("S_m", "最小ステップ数", "Fenske式による最小段数+1", "-"),
+            ("N_m", "最小理論段数", "N_m=S_m-1", "段"),
+            ("X, Y", "Gilliland変数", "還流比と理論段数の相関に用いる無次元変数", "-"),
+            ("S", "理論ステップ数", "Gilliland/Molokanov相関によるN+1", "段"),
+            ("N", "理論段数", "S-1。実段数計算前の理論値", "段"),
+            ("η", "塔効率", "実段数換算に使用する総合効率", "-"),
+            ("N_actual", "実段数", "ceil(N/η)", "段"),
+            ("N_mF", "最小原料供給段数", "塔頂から原料供給段までのFenske最小段数", "段"),
+            ("N_F", "理論原料供給段", "Molokanov法による塔頂からの供給段推算", "段"),
+            ("N_F,actual", "実原料供給段", "ceil(N_F/η)", "段"),
+            ("N_R,N_S", "精留部・回収部段数", "Kirkbride式による理論段数配分", "段"),
+            ("N_R/N_S", "Kirkbride段数比", "精留部段数と回収部段数の比", "-"),
+        ]
+        for row in rows:
+            tree.insert("", "end", values=tuple(format_display_notation(value) for value in row))
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scroll.set)
+        tree.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
 
     def _build_stream_tables(self):
         outer = ttk.Frame(self.stream_tab)
@@ -1423,31 +2315,176 @@ class DistillationGUI(tk.Tk):
         self.comp_tree.pack(side="left", fill="both", expand=True)
         comp_scroll.pack(side="right", fill="y")
 
+        estimate_box = ttk.LabelFrame(outer, text="Fenske式から逆算したゼロ流量成分の推算値（診断用・実入力は変更しません）")
+        estimate_box.pack(fill="x", expand=False, pady=(8, 0))
+        estimate_cols = ("component", "zero_side", "input_value", "estimated", "estimated_d", "estimated_w")
+        self.fenske_tree = ttk.Treeview(estimate_box, columns=estimate_cols, show="headings", height=4)
+        estimate_headers = {
+            "component": "成分", "zero_side": "ゼロ入力の側",
+            "input_value": "入力値 [kmol/h]",
+            "estimated": "Fenske逆算値 [kmol/h]",
+            "estimated_d": "推算D_i [kmol/h]",
+            "estimated_w": "推算W_i [kmol/h]",
+        }
+        for col in estimate_cols:
+            self.fenske_tree.heading(col, text=estimate_headers[col])
+            self.fenske_tree.column(col, width=190, anchor="center")
+        self.fenske_tree.pack(fill="x", expand=True, padx=4, pady=4)
+
     def _replace_figure(self, parent, fig, old_canvas):
+        """Embed a proportionally scaled Matplotlib figure in a vertical scroller.
+
+        The old implementation changed both figure width and height to the
+        entire tab viewport. That stretched wide figures and clipped tall ones.
+        Here the original figure aspect ratio is preserved; tall figures scroll.
+        """
         for child in parent.winfo_children():
             child.destroy()
-        canvas = FigureCanvasTkAgg(fig, master=parent)
-        widget = canvas.get_tk_widget()
-        widget.pack(fill="both", expand=True)
 
-        # Keep the figure canvas synchronized with the actual tab size.  The
-        # McCabe axes additionally use aspect='equal', so its 0..1 x/y square
-        # remains square in both windowed and full-screen layouts.
-        resize_state = {"last": None}
-        def _on_canvas_configure(event):
-            width = max(480, int(event.width))
-            height = max(360, int(event.height))
-            size = (width, height)
-            if resize_state["last"] == size:
+        host = ttk.Frame(parent)
+        host.pack(fill="both", expand=True)
+        scroll_canvas = tk.Canvas(host, highlightthickness=0, borderwidth=0)
+        v_scroll = ttk.Scrollbar(host, orient="vertical", command=scroll_canvas.yview)
+        scroll_canvas.configure(yscrollcommand=v_scroll.set)
+        v_scroll.pack(side="right", fill="y")
+        scroll_canvas.pack(side="left", fill="both", expand=True)
+
+        inner = ttk.Frame(scroll_canvas)
+        window_id = scroll_canvas.create_window((0, 0), window=inner, anchor="nw")
+        figure_canvas = FigureCanvasTkAgg(fig, master=inner)
+        widget = figure_canvas.get_tk_widget()
+        widget.pack(side="top", anchor="n", pady=8)
+
+        original_w, original_h = fig.get_size_inches()
+        aspect = original_w / max(original_h, 1e-9)
+        resize_state = {"last_width": None}
+
+        def update_scroll_region(_event=None):
+            scroll_canvas.configure(scrollregion=scroll_canvas.bbox("all"))
+
+        def resize_figure(event):
+            viewport_width = max(300, int(event.width))
+            # Keep charts readable on large screens without growing endlessly.
+            content_width = max(260, min(viewport_width - 16, 1400))
+            if resize_state["last_width"] == content_width:
+                scroll_canvas.itemconfigure(window_id, width=viewport_width)
+                scroll_canvas.after_idle(update_scroll_region)
                 return
-            resize_state["last"] = size
+            resize_state["last_width"] = content_width
+            content_height = max(1, int(round(content_width / aspect)))
             dpi = fig.get_dpi()
-            fig.set_size_inches(width / dpi, height / dpi, forward=False)
-            canvas.draw_idle()
+            fig.set_size_inches(content_width / dpi, content_height / dpi, forward=False)
+            widget.configure(width=content_width, height=content_height)
+            scroll_canvas.itemconfigure(window_id, width=viewport_width)
+            figure_canvas.draw_idle()
+            scroll_canvas.after_idle(update_scroll_region)
 
-        widget.bind("<Configure>", _on_canvas_configure, add="+")
-        canvas.draw()
-        return canvas
+        inner.bind("<Configure>", update_scroll_region, add="+")
+        scroll_canvas.bind("<Configure>", resize_figure, add="+")
+
+        def on_mousewheel(event):
+            if getattr(event, "delta", 0):
+                units = int(-event.delta / 120)
+                if units == 0:
+                    units = -1 if event.delta > 0 else 1
+                scroll_canvas.yview_scroll(units, "units")
+            elif getattr(event, "num", None) == 4:
+                scroll_canvas.yview_scroll(-1, "units")
+            elif getattr(event, "num", None) == 5:
+                scroll_canvas.yview_scroll(1, "units")
+            return "break"
+
+        for target in (scroll_canvas, inner, widget):
+            target.bind("<MouseWheel>", on_mousewheel, add="+")
+            target.bind("<Button-4>", on_mousewheel, add="+")
+            target.bind("<Button-5>", on_mousewheel, add="+")
+
+        figure_canvas.draw()
+        parent.after_idle(lambda: resize_figure(type("Event", (), {
+            "width": max(parent.winfo_width(), 600), "height": parent.winfo_height()
+        })()))
+        return figure_canvas
+
+    def select_graph_save_dir(self):
+        """Choose a persistent output directory for exported PNG figures."""
+        initial = self.graph_save_dir
+        if not initial.exists():
+            initial = Path.home()
+        selected = filedialog.askdirectory(
+            title="グラフの保存先フォルダを選択",
+            initialdir=str(initial),
+            mustexist=True,
+        )
+        if selected:
+            self.graph_save_dir = Path(selected).expanduser().resolve()
+            self.graph_save_dir_label.configure(text=f"保存先: {self.graph_save_dir}")
+
+    def _get_display_digits(self):
+        try:
+            return max(0, min(12, int(self.display_digits_var.get())))
+        except (ValueError, tk.TclError):
+            return 4
+
+    def _stream_entries(self, stream):
+        return {"D": self.d_vars, "W": self.b_vars}[stream]
+
+    def _cached_stream_flows(self, stream):
+        """Return exact cached flows only while the rounded entry text is unchanged."""
+        cache = self._auto_split_cache.get(stream)
+        if not cache or cache["unit"] != self.flow_units[stream].get():
+            return None
+        current = [variable.get() for variable in self._stream_entries(stream)]
+        if current != cache["display"]:
+            return None
+        flows = list(cache["flows"])
+        if self.flow_units[stream].get() == "モル分率[-]":
+            old_total = float(cache.get("total_display") or 0.0)
+            new_total = read_float_or_default(
+                self.total_vars[stream].get(), 0.0, f"{stream}全流量"
+            )
+            if old_total <= 0 or new_total <= 0:
+                return None
+            if not math.isclose(old_total, new_total, rel_tol=0.0, abs_tol=1e-12):
+                # If only the total-flow input changed, preserve the exact
+                # cached composition and scale the component flows to it.
+                flows = [value / old_total * new_total for value in flows]
+                cache["flows"] = list(flows)
+                cache["total_display"] = f"{new_total:.15g}"
+        return flows
+
+    def _write_cached_stream_flows(self, stream, flows):
+        """Write rounded values for display while retaining full-precision flows."""
+        unit = self.flow_units[stream].get()
+        total = sum(flows)
+        total_display = None
+        if unit == "モル分率[-]":
+            if total <= 0:
+                raise ValueError(f"{stream}列は全流量が0のためモル分率表示にできません。")
+            total_display = f"{total:.15g}"
+            self.total_vars[stream].set(total_display)
+        digits = self._get_display_digits()
+        display_values = []
+        for flow in flows:
+            shown = kmol_h_to_flow(flow, unit, total if unit == "モル分率[-]" else None)
+            display_values.append(format_display_number(shown, digits))
+        for variable, shown in zip(self._stream_entries(stream), display_values):
+            variable.set(shown)
+        self._auto_split_cache[stream] = {
+            "flows": list(flows), "unit": unit, "display": list(display_values),
+            "total_display": total_display,
+        }
+
+    def _on_display_digits_changed(self, *_args):
+        """Refresh flow tables and rounded auto-split entries at the chosen precision."""
+        if self.last_result is not None and self.last_comps is not None and hasattr(self, "state_tree"):
+            try:
+                self._fill_stream_tables(self.last_result, self.last_comps)
+                for stream in ("D", "W"):
+                    cached = self._cached_stream_flows(stream)
+                    if cached is not None:
+                        self._write_cached_stream_flows(stream, cached)
+            except (ValueError, tk.TclError):
+                pass
 
     def _fill_stream_tables(self, res, comps):
         for tree in (self.state_tree, self.comp_tree):
@@ -1466,20 +2503,168 @@ class DistillationGUI(tk.Tk):
             ("缶出液", res["TW"], res["PW"], res["B"], "液相", res["xB"], res["_bottoms_flow"]),
         ])
 
+        digits = self._get_display_digits()
         for stream_name, temperature, pressure, total_flow, phase, mole_fracs, component_flows in streams:
             self.state_tree.insert("", "end", values=(
                 stream_name, f"{temperature:.4f}", f"{pressure:.4f}",
-                f"{total_flow:.6f}", phase,
+                format_display_number(total_flow, digits), phase,
             ))
             for comp, flow, mole_fraction in zip(comps, component_flows, mole_fracs):
                 self.comp_tree.insert("", "end", values=(
-                    stream_name, comp.name, f"{flow:.8f}", f"{mole_fraction:.8f}"
+                    stream_name, display_component_name(comp.name),
+                    format_display_number(flow, digits),
+                    format_display_number(mole_fraction, digits),
                 ))
+        for item in self.fenske_tree.get_children():
+            self.fenske_tree.delete(item)
+        estimates = res.get("fenske_zero_estimates", [])
+        if estimates:
+            for estimate in estimates:
+                self.fenske_tree.insert("", "end", values=(
+                    f"No.{estimate['no']} {display_component_name(estimate['name'])}", estimate["zero_side"],
+                    f"{estimate['input_zero_flow']:.8e}",
+                    f"{estimate['estimated_flow']:.8e}",
+                    f"{estimate['estimated_d']:.8e}",
+                    f"{estimate['estimated_w']:.8e}",
+                ))
+        else:
+            self.fenske_tree.insert("", "end", values=("対象成分なし", "—", "—", "—", "—", "—"))
+
+    def _ensure_result_for_export(self):
+        if self.last_result is None or self.last_comps is None:
+            messagebox.showinfo("Excel出力", "先に運転条件タブで計算を実行してください。")
+            return False
+        return True
+
+    def export_excel_new(self):
+        """Export calculation results to a newly generated multi-sheet workbook."""
+        if not self._ensure_result_for_export():
+            return
+        case_name = re.sub(r"[^0-9A-Za-zぁ-んァ-ヶ一-龠._-]+", "_", self.last_result.get("case", "design"))
+        path = filedialog.asksaveasfilename(
+            title="設計計算結果Excelの保存先",
+            initialdir=str(self.graph_save_dir),
+            initialfile=f"{case_name or 'design'}_設計計算結果.xlsx",
+            defaultextension=".xlsx",
+            filetypes=[("Excelブック", "*.xlsx")],
+        )
+        if not path:
+            return
+        if Path(path).exists() and not messagebox.askyesno(
+                "上書き確認", f"次のファイルは既に存在します。上書きしますか？\n{path}"):
+            return
+        try:
+            saved = export_new_excel(
+                self.last_result, self.last_comps, path,
+                display_digits=self._get_display_digits(),
+            )
+            messagebox.showinfo("Excel出力完了", f"10シートの計算データを保存しました。\n{saved}")
+        except Exception as exc:
+            messagebox.showerror("Excel出力エラー", str(exc))
+
+    def _choose_template_target(self, sheet_names):
+        """Small modal dialog to select a worksheet and upper-left output cell."""
+        dialog = tk.Toplevel(self)
+        dialog.title("テンプレート出力先")
+        dialog.transient(self)
+        dialog.grab_set()
+        dialog.resizable(False, False)
+        result = {"value": None}
+        frame = ttk.Frame(dialog, padding=12)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text="書き込み先のワークシート").grid(row=0, column=0, sticky="w", pady=4)
+        sheet_var = tk.StringVar(value=sheet_names[0] if sheet_names else "")
+        combo = ttk.Combobox(frame, textvariable=sheet_var, values=sheet_names,
+                             state="readonly", width=32)
+        combo.grid(row=1, column=0, sticky="ew", pady=4)
+        ttk.Label(frame, text="書き込み開始セル（例：A1、C5）").grid(row=2, column=0, sticky="w", pady=(8, 4))
+        cell_var = tk.StringVar(value="A1")
+        ttk.Entry(frame, textvariable=cell_var, width=16).grid(row=3, column=0, sticky="w", pady=4)
+        ttk.Label(frame, text="選択セルから下方向へ、全計算表を順番に書き込みます。\nテンプレート原本は変更せず、別ファイルとして保存します。",
+                  foreground="#555555", justify="left").grid(row=4, column=0, sticky="w", pady=(8, 4))
+        buttons = ttk.Frame(frame)
+        buttons.grid(row=5, column=0, sticky="e", pady=(10, 0))
+
+        def accept():
+            cell = cell_var.get().strip().upper()
+            if not re.fullmatch(r"[A-Z]{1,3}[1-9][0-9]*", cell):
+                messagebox.showerror("入力エラー", "開始セルはA1やC5の形式で指定してください。", parent=dialog)
+                return
+            result["value"] = (sheet_var.get(), cell)
+            dialog.destroy()
+
+        ttk.Button(buttons, text="キャンセル", command=dialog.destroy).pack(side="right", padx=4)
+        ttk.Button(buttons, text="次へ", command=accept).pack(side="right", padx=4)
+        dialog.bind("<Return>", lambda _e: accept())
+        self.wait_window(dialog)
+        return result["value"]
+
+    def export_excel_template(self):
+        """Export calculation results into a selected area of an existing workbook."""
+        if not self._ensure_result_for_export():
+            return
+        template_path = filedialog.askopenfilename(
+            title="Excelテンプレートを選択",
+            filetypes=[("Excelブック", "*.xlsx *.xlsm"), ("Excelブック（xlsx）", "*.xlsx"),
+                       ("マクロ有効ブック（xlsm）", "*.xlsm")],
+        )
+        if not template_path:
+            return
+        try:
+            openpyxl = _require_openpyxl()
+            keep_vba = Path(template_path).suffix.lower() == ".xlsm"
+            template_wb = openpyxl.load_workbook(template_path, read_only=True, keep_vba=keep_vba)
+            sheet_names = list(template_wb.sheetnames)
+            template_wb.close()
+            target = self._choose_template_target(sheet_names)
+            if not target:
+                return
+            sheet_name, start_cell = target
+            source = Path(template_path)
+            default_suffix = "_filled" + source.suffix.lower()
+            output_path = filedialog.asksaveasfilename(
+                title="テンプレートへの書き込み結果を別名保存",
+                initialdir=str(source.parent),
+                initialfile=source.stem + default_suffix,
+                defaultextension=source.suffix.lower(),
+                filetypes=[("選択した形式", f"*{source.suffix.lower()}")],
+            )
+            if not output_path:
+                return
+            if Path(output_path).expanduser().resolve() == source.resolve():
+                raise ValueError("テンプレート原本を上書きしないでください。別名で保存してください。")
+            if Path(output_path).exists() and not messagebox.askyesno(
+                    "上書き確認", f"次のファイルは既に存在します。上書きしますか？\n{output_path}"):
+                return
+            if Path(output_path).suffix.lower() != source.suffix.lower():
+                raise ValueError("テンプレートと同じ拡張子で保存してください（xlsmのマクロ保持のため）。")
+
+            def confirm_overwrite(cells, last_row, last_col):
+                return messagebox.askyesno(
+                    "既存セルの上書き確認",
+                    f"指定範囲に既存データがあります（例: {', '.join(cells)}）。\n"
+                    f"書き込み範囲は開始セル{start_cell}から概ね{last_row}行・{last_col}列までです。\n"
+                    "この範囲の値を上書きしてよろしいですか？\n"
+                    "セルの書式と範囲外の内容は保持します。"
+                )
+
+            saved = export_to_excel_template(
+                template_path, output_path, sheet_name, start_cell,
+                self.last_result, self.last_comps,
+                display_digits=self._get_display_digits(),
+                confirm_overwrite=confirm_overwrite,
+            )
+            if saved is None:
+                return
+            messagebox.showinfo("Excel出力完了", f"テンプレートの指定シートへ出力しました。\nシート: {sheet_name}\n開始セル: {start_cell}\n保存先: {saved}")
+        except Exception as exc:
+            messagebox.showerror("テンプレート出力エラー", str(exc))
 
     def clear_db(self):
         for dv, bv in zip(self.d_vars, self.b_vars):
             dv.set("")
             bv.set("")
+        self._auto_split_cache.clear()
 
     def execute(self, save_graphs=False):
         try:
@@ -1491,37 +2676,80 @@ class DistillationGUI(tk.Tk):
             R_mult = read_float_or_default(self.vars["R_mult"].get(), 1.5, "還流倍率")
             eta = read_float_or_default(self.vars["eta"].get(), 0.8, "塔効率")
 
-            comps, d_flow, b_flow = [], [], []
-            for i, base in enumerate(BASE_COMPS):
-                F_i = read_float_or_default(self.f_vars[i].get(), base.F, f"{base.name}の原料流量")
-                if F_i < 0:
-                    raise ValueError(f"{base.name}: 原料流量Fは0以上で入力してください。")
-                comps.append(Comp(base.no, base.name, F_i, base.A, base.B, base.C))
-                di = parse_opt_float(self.d_vars[i].get())
-                bi = parse_opt_float(self.b_vars[i].get())
-
-                if di is None and bi is None:
-                    di = F_i * DEFAULT_DISTILLATE_RECOVERY[i]
-                    bi = F_i - di
-                elif di is not None and bi is None:
-                    if not math.isfinite(di) or not 0 <= di <= F_i:
-                        raise ValueError(f"{base.name}: 留出流量dは0～Fの範囲で入力してください。")
-                    bi = F_i - di
-                elif di is None and bi is not None:
-                    if not math.isfinite(bi) or not 0 <= bi <= F_i:
-                        raise ValueError(f"{base.name}: 缶出流量bは0～Fの範囲で入力してください。")
-                    di = F_i - bi
-                else:
-                    if not math.isfinite(di) or not math.isfinite(bi) or di < 0 or bi < 0:
-                        raise ValueError(f"{base.name}: 留出・缶出流量は0以上の有限値で入力してください。")
-                    tol = 1e-6 * max(1.0, F_i)
-                    if abs((di + bi) - F_i) > tol:
+            def read_stream_column(stream_key, variables, label):
+                unit = self.flow_units[stream_key].get()
+                raw = [parse_opt_float(v.get()) for v in variables]
+                if unit == "モル分率[-]":
+                    if all(value is None for value in raw):
+                        return [None] * len(raw)
+                    if any(value is None for value in raw):
                         raise ValueError(
-                            f"{base.name}: d+b=Fになっていません "
-                            f"(d+b={di + bi:.8g}, F={F_i:.8g})。"
+                            f"{label}をモル分率で入力する場合、全成分の値を入力してください。"
+                        )
+                    total = read_float_or_default(
+                        self.total_vars[stream_key].get(), 0.0, f"{label}全流量"
+                    )
+                    if total <= 0:
+                        raise ValueError(f"{label}の全流量は正の値にしてください。")
+                    if any((not math.isfinite(v)) or v < 0 or v > 1 for v in raw):
+                        raise ValueError(f"{label}のモル分率は0～1の有限値で入力してください。")
+                    fraction_sum = sum(raw)
+                    if not math.isclose(fraction_sum, 1.0, rel_tol=0.0, abs_tol=1e-6):
+                        raise ValueError(
+                            f"{label}のモル分率合計が1ではありません: {fraction_sum:.10f}"
+                        )
+                    return [flow_to_kmol_h(v, unit, total) for v in raw]
+                result = []
+                for value in raw:
+                    if value is None:
+                        result.append(None)
+                    else:
+                        result.append(flow_to_kmol_h(value, unit))
+                return result
+
+            F_values = read_stream_column("F", self.f_vars, "原料F")
+            if any(v is None for v in F_values):
+                raise ValueError("原料Fは全成分について入力してください。")
+            comps = []
+            for base, F_i in zip(BASE_COMPS, F_values):
+                if F_i < 0:
+                    raise ValueError(f"{base.name}: 原料Fは0以上で入力してください。")
+                comps.append(Comp(base.no, base.name, F_i, base.A, base.B, base.C))
+
+            d_values = self._cached_stream_flows("D")
+            if d_values is None:
+                d_values = read_stream_column("D", self.d_vars, "留出液D")
+            w_values = self._cached_stream_flows("W")
+            if w_values is None:
+                w_values = read_stream_column("W", self.b_vars, "缶出液W")
+            d_flow, b_flow = [], []
+            for i, comp in enumerate(comps):
+                di, wi = d_values[i], w_values[i]
+                F_i = comp.F
+                if di is None and wi is None:
+                    di = F_i * DEFAULT_DISTILLATE_RECOVERY[i]
+                    wi = F_i - di
+                elif di is not None and wi is None:
+                    tol = 1e-6 * max(1.0, F_i)
+                    if di < 0 or di > F_i + tol:
+                        raise ValueError(f"{comp.name}: 留出流量D_iが原料F_iの範囲外です。")
+                    wi = F_i - di
+                elif di is None and wi is not None:
+                    tol = 1e-6 * max(1.0, F_i)
+                    if wi < 0 or wi > F_i + tol:
+                        raise ValueError(f"{comp.name}: 缶出流量W_iが原料F_iの範囲外です。")
+                    di = F_i - wi
+                else:
+                    if not all(math.isfinite(v) and v >= 0 for v in (di, wi)):
+                        raise ValueError(f"{comp.name}: D_i・W_iは0以上の有限値で入力してください。")
+                    tol = 1e-6 * max(1.0, F_i)
+                    if abs((di + wi) - F_i) > tol:
+                        raise ValueError(
+                            f"{comp.name}: D_i+W_i=F_iになっていません "
+                            f"(D_i+W_i={di + wi:.8g}, F_i={F_i:.8g})。"
                         )
                 d_flow.append(di)
-                b_flow.append(bi)
+                b_flow.append(wi)
 
             t1_mode = "dew" if self.t1_mode_var.get().startswith("露点型") else "bubble"
             split_mode = "auto" if self.split_mode_var.get().startswith("自動") else "manual"
@@ -1535,17 +2763,18 @@ class DistillationGUI(tk.Tk):
             )
             res["_distillate_flow"] = list(res["d_flow"])
             res["_bottoms_flow"] = list(res["b_flow"])
+            res["input_units"] = {key: self.flow_units[key].get() for key in ("F", "D", "W")}
             if split_mode == "auto":
-                # Show the adjusted split in the input table for traceability.
-                for dv, bv, di, bi in zip(self.d_vars, self.b_vars,
-                                          res["d_flow"], res["b_flow"]):
-                    dv.set(f"{di:.6f}")
-                    bv.set(f"{bi:.6f}")
+                # Rounded entry strings are for display only. The cache preserves
+                # exact internal flows so the next run is not affected by rounding.
+                self._write_cached_stream_flows("D", res["d_flow"])
+                self._write_cached_stream_flows("W", res["b_flow"])
             self.last_result = res
+            self.last_comps = comps
 
             summary = [
                 f"=== {res['case']} ===",
-                f"塔頂温度T1の解法: {'露点型（資料）' if res['t1_mode'] == 'dew' else '泡点型'}"
+                f"塔頂温度T1の解法: {'露点型' if res['t1_mode'] == 'dew' else '泡点型'}"
                 f" / 分配調整: {'自動（Fenske整合）' if res['split_mode'] == 'auto' else '手動（入力値）'}",
                 f"仕様判定: {'OK' if res['spec_ok'] else 'NG'} "
                 f"(留出プロパン xD={res['xD_C3']:.6f}, 缶出ブタン合計 xB={res['xB_C4tot']:.6f})",
@@ -1555,10 +2784,14 @@ class DistillationGUI(tk.Tk):
                 f"缶出流量 B = {res['B']:.5f} kmol/h",
                 f"レシーバー：T={res['TR']:.3f} K, P={res['PR']:.3f} kPa",
                 f"塔頂：T={res['T1']:.3f} K, P={res['P1']:.3f} kPa",
-                f"原料供給位置の代表圧力 PF={res['PF']:.3f} kPa, TF={res['TF']:.3f} K",
+                f"原料供給位置の代表圧力 P_F={res['PF']:.3f} kPa, T_F={res['TF']:.3f} K",
+                "原料温度での各成分蒸気圧 p_Fi [kPa]: " + ", ".join(
+                    f"{c.name}={p:.3f}" for c, p in zip(comps, res['p_Fi'])
+                ),
                 f"塔底：T={res['TW']:.3f} K, P={res['PW']:.3f} kPa",
                 "",
                 f"Fenske：Sm={res['Sm_2_4']:.4f}, Nm={res['Nm']:.4f}",
+                f"Fenskeゼロ流量推算対象: {len(res.get('fenske_zero_estimates', []))}成分（詳細は流れ・組成タブ）",
                 f"Underwood：Rm={res['Rm']:.5f}, R={res['R']:.5f}, q={res['q']:.5f}",
                 f"Gilliland：X={res['X']:.5f}, Y={res['Y']:.5f}, N={res['N']:.3f}",
                 f"理論段数 N={res['N']:.3f} → 実段数={res['N_actual']}段",
@@ -1578,10 +2811,10 @@ class DistillationGUI(tk.Tk):
                 summary.append("【Antoine適用温度範囲の警告】")
                 summary.extend(f"・{w}" for w in res["antoine_warnings"])
             self.summary_text.delete("1.0", tk.END)
-            self.summary_text.insert(tk.END, "\n".join(summary))
+            self.summary_text.insert(tk.END, format_display_notation("\n".join(summary)))
 
             self.process_text.delete("1.0", tk.END)
-            self.process_text.insert(tk.END, format_calculation_report(res, comps))
+            self.process_text.insert(tk.END, format_display_notation(format_calculation_report(res, comps)))
             self._fill_stream_tables(res, comps)
 
             self.mccabe_canvas = self._replace_figure(
@@ -1594,11 +2827,18 @@ class DistillationGUI(tk.Tk):
                 self.diagnostic_tab, make_diagnostic_figure(res), self.diagnostic_canvas
             )
 
-            csv_path = self.out_dir / "design_summary_gui_v4.csv"
+            csv_path = self.out_dir / "design_summary_gui_v5.csv"
             csv_res = {k: v for k, v in res.items()
                        if k not in ("q_func", "g_func", "mccabe", "kirkbride", "alphas", "_distillate_flow", "_bottoms_flow", "trace", "split_history", "d_flow", "b_flow")}
             csv_res["kirkbride_ratio"] = (res["kirkbride"]["ratio"] if res["kirkbride"] is not None else "N/A")
             csv_res["mccabe_stages"] = (res["mccabe"]["stages"] if res["mccabe"] is not None else "N/A")
+            csv_res["fenske_zero_estimates"] = "; ".join(
+                f"No.{item['no']}:{item['zero_side']}={item['estimated_flow']:.10e} kmol/h"
+                for item in res.get("fenske_zero_estimates", [])
+            ) or "none"
+            csv_res["input_units"] = "; ".join(
+                f"{key}={self.flow_units[key].get()}" for key in ("F", "D", "W")
+            )
             write_header = not csv_path.exists()
             with open(csv_path, "a", newline="", encoding="utf-8") as f:
                 writer = csv.DictWriter(f, fieldnames=list(csv_res.keys()))
@@ -1607,7 +2847,7 @@ class DistillationGUI(tk.Tk):
                 writer.writerow(csv_res)
 
             if save_graphs:
-                paths = save_plot_files(case_name, res, self.out_dir)
+                paths = save_plot_files(case_name, res, self.graph_save_dir)
                 messagebox.showinfo(
                     "グラフ保存完了",
                     "以下のグラフを保存しました。\n" + "\n".join(str(p) for p in paths)
