@@ -1,4 +1,5 @@
 import csv
+from copy import copy as copy_style
 import math
 import re
 from dataclasses import dataclass
@@ -457,16 +458,27 @@ def solve_q_flash(comps, zF, PF, TF):
         return 1.0, K, f
 
     lo, hi = 0.0, q_hi
-    for _ in range(180):
+    iterations = 0
+    for iterations in range(1, 181):
         mid = 0.5 * (lo + hi)
         f_mid = f(mid)
         if abs(f_mid) <= 1e-13:
-            return mid, K, f
+            # Keep the enclosing interval for a meaningful error estimate.
+            lo = min(lo, mid)
+            hi = max(hi, mid)
+            break
         if f_mid > 0:
             lo = mid
         else:
             hi = mid
-    return 0.5 * (lo + hi), K, f
+        if hi - lo <= 1e-14 * max(1.0, abs(mid)):
+            break
+    q = 0.5 * (lo + hi)
+    f.bracket = (lo, hi)
+    f.iterations = iterations
+    f.interval_width = hi - lo
+    f.residual = f(q)
+    return q, K, f
 
 
 def underwood_solve(comps, zF, xD, q, TF,
@@ -507,6 +519,8 @@ def underwood_solve(comps, zF, xD, q, TF,
         raise RuntimeError("キー成分間にUnderwoodの極が見つかりません。")
 
     roots = []
+    root_brackets = []
+    root_iterations = []
     for pole_a, pole_b in zip(poles[:-1], poles[1:]):
         gap = pole_b - pole_a
         eps = min(gap * 1e-8, max(1e-12, 1e-10 * max(1.0, abs(pole_a), abs(pole_b))))
@@ -518,17 +532,22 @@ def underwood_solve(comps, zF, xD, q, TF,
                 f"g(lo)={g_lo:.6g}, g(hi)={g_hi:.6g}"
             )
 
-        for _ in range(180):
+        iterations = 0
+        for iterations in range(1, 181):
             mid = 0.5 * (lo + hi)
             g_mid = g(mid)
             if abs(g_mid) <= 1e-12:
-                lo = hi = mid
+                # Preserve the current bracket instead of reporting zero width.
                 break
             if g_lo * g_mid > 0:
                 lo, g_lo = mid, g_mid
             else:
                 hi = mid
+            if hi - lo <= 1e-14 * max(1.0, abs(mid)):
+                break
         roots.append(0.5 * (lo + hi))
+        root_brackets.append((lo, hi))
+        root_iterations.append(iterations)
 
     rms = []
     for k in roots:
@@ -542,6 +561,13 @@ def underwood_solve(comps, zF, xD, q, TF,
 
     if not rms:
         raise RuntimeError("有効なUnderwood根がありません。")
+    g.root_brackets = root_brackets
+    g.root_iterations = root_iterations
+    g.root_residuals = [g(k) for k in roots]
+    g.theoretical_residuals = [
+        sum(z / (k - a) for z, a in zip(zF, alphas)) - (1.0 - q) / k
+        for k in roots
+    ]
     return alphas, g, roots, rms, sum(rms) / len(rms)
 
 
@@ -1135,9 +1161,26 @@ def run_case(
         + ", ".join(f"{c.name}={k:.10f}" for c, k in zip(comps, K))
     )
     trace.append(
+        f"フラッシュ収束診断：反復回数={getattr(q_func, 'iterations', 0)}, "
+        f"最終区間=[{getattr(q_func, 'bracket', (q, q))[0]:.12g}, "
+        f"{getattr(q_func, 'bracket', (q, q))[1]:.12g}], "
+        f"区間幅={getattr(q_func, 'interval_width', 0.0):.6g}, "
+        f"絶対残差={abs(q_func(q)):.6g}"
+    )
+    trace.append(
         f"フラッシュ関数 f(q)=Σ[z_Fi/(q+(1-q)K_Fi)]-1: "
         f"f(0)={q_func(0.0):.10g}, f(q*)={q_func(q):.10g}, "
         f"f(1)={q_func(1.0):.10g}（q=1は自明根として除外）, q*={q:.10f}"
+    )
+    trace.append(
+        "Underwood根の収束診断："
+        + "; ".join(
+            f"根{j}: k={k:.12g}, g_plot(k)={g_func(k):.6g}, "
+            f"g_theory(k)={g_func.theoretical_residuals[j-1]:.6g}, "
+            f"区間幅={g_func.root_brackets[j-1][1]-g_func.root_brackets[j-1][0]:.6g}, "
+            f"反復={g_func.root_iterations[j-1]}"
+            for j, k in enumerate(roots, 1)
+        )
     )
     trace.append(
         "Underwood: αF1i=["
@@ -1427,6 +1470,13 @@ def format_calculation_report(res, comps):
         f"f(q)={res['q_func'](res['q']):.10g}; "
         f"f(1)={res['q_func'](1.0):.10g}（q=1は自明根のため除外）"
     )
+    q_bracket = getattr(res['q_func'], 'bracket', (res['q'], res['q']))
+    lines.append(
+        f"収束診断：反復={getattr(res['q_func'], 'iterations', 0)}, "
+        f"最終区間=[{q_bracket[0]:.12g}, {q_bracket[1]:.12g}], "
+        f"区間幅={getattr(res['q_func'], 'interval_width', 0.0):.6g}, "
+        f"絶対残差={abs(res['q_func'](res['q'])):.6g}"
+    )
     lines.append("x_Fi = z_Fi/[q+(1-q)K_Fi];  Σx_Fi = 1")
     lines.append(f"F_L=qF={res['F_liquid']:.8f} kmol/h")
     lines.append(f"F_V=(1-q)F={res['F_vapor']:.8f} kmol/h")
@@ -1446,7 +1496,15 @@ def format_calculation_report(res, comps):
     for c, alpha in zip(comps, res['alphas']):
         lines.append(f"{c.name:<9} {alpha:.8f}")
     for j, (root, rm) in enumerate(zip(res['roots'], res['Rm_roots']), start=1):
+        bracket = res['g_func'].root_brackets[j-1]
         lines.append(f"根{j}: k={root:.10f} → Rm({j})={rm:.10f}")
+        lines.append(
+            f"  収束診断：g_plot(k)={res['g_func'](root):.6g}, "
+            f"g_theory(k)={res['g_func'].theoretical_residuals[j-1]:.6g}, "
+            f"最終区間=[{bracket[0]:.12g}, {bracket[1]:.12g}], "
+            f"区間幅={bracket[1]-bracket[0]:.6g}, "
+            f"反復={res['g_func'].root_iterations[j-1]}"
+        )
     lines.append(f"採用Rm = 根から得たRmの算術平均 = {res['Rm']:.10f}")
     lines.append(f"R = {res['R_mult']:.6f} Rm = {res['R']:.10f}")
     lines.append("")
@@ -1502,13 +1560,73 @@ def format_calculation_report(res, comps):
     lines.append("")
     lines.append("[11] 計算トレース（入力・式・代入した数値の記録）")
     lines.extend(f"  {line}" for line in res.get("trace", []))
+    lines.append("")
+
+    lines.append("[12] グラフ描画に使用した関数式・描画条件")
+    lines.append("(a) フラッシュ診断グラフ f(q)")
+    lines.append("描画関数：f(q) = Σᵢ z_Fi/[q+(1-q)K_Fi] - 1")
+    lines.append("描画範囲：0 ≤ q ≤ 1、1001点（q=j/1000, j=0,...,1000）")
+    lines.append("横軸=q [-]、縦軸=f(q) [-]。q=0の水平線ではなく、f(q)=0の基準線と採用解qの垂直線を併記。")
+
+    lines.append("(b) Underwood診断グラフ g(k)")
+    lines.append("描画関数：g_plot(k) = k Σᵢ[z_Fi/(k-α_F1i)] - (1-q)")
+    lines.append("根を求める式：Σᵢ[z_Fi/(k-α_F1i)] - (1-q)/k = 0")
+    lines.append("両式は k ≠ 0 において同じ根を与える。グラフは上記 g_plot(k) を縦軸値として描画。")
+    alpha_values = res.get("alphas", [])
+    if alpha_values:
+        alpha_low, alpha_high = min(alpha_values), max(alpha_values)
+        alpha_pad = max(0.5, (alpha_high - alpha_low) * 0.06)
+        k_low, k_high = alpha_low - alpha_pad, alpha_high + alpha_pad
+        lines.append(
+            f"描画範囲：{k_low:.10g} ≤ k ≤ {k_high:.10g}、1601点。 "
+            f"pad=max(0.5, 0.06×(αmax-αmin))={alpha_pad:.8g}。"
+        )
+        lines.append("不連続点処理：|k-α_F1i|<0.025 の点、および非有限値・|g_plot(k)|≥30の点は描画しない。")
+        lines.append("補助線：g_plot(k)=0、採用根k、各極k=α_F1i。")
+    else:
+        lines.append("相対揮発度がないため、kの描画範囲は設定されません。")
+
+    lines.append("(c) McCabe–Thiele擬二成分グラフ")
+    mt = res.get("mccabe")
+    if mt:
+        lines.append(
+            f"気液平衡曲線：y_eq = α_av x/[1+(α_av-1)x], α_av={mt['alpha_av']:.10g}"
+        )
+        lines.append("対角線：y=x")
+        lines.append(f"精留部操作線：y={mt['m_rect']:.10g}x+({mt['b_rect']:.10g})")
+        lines.append(f"回収部操作線：y={mt['m_strip']:.10g}x+({mt['b_strip']:.10g})")
+        if mt["qline"]["vertical"]:
+            lines.append(f"q線：x={mt['qline']['x']:.10g}（q≈1のため垂直線）")
+        else:
+            lines.append(f"q線：y={mt['qline']['m']:.10g}x+({mt['qline']['b']:.10g})")
+        lines.append(
+            f"作図範囲：0≤x≤1、0≤y≤1。平衡曲線401点、各操作線101点、"
+            f"q線201点（垂直q線はx一定）、階段作図は計算した座標列を使用。"
+        )
+        lines.append(
+            f"キー成分組成：x_D={mt['xD']:.10g}, x_B={mt['xB']:.10g}, "
+            f"z_F={mt['zF']:.10g}; q線と精留部操作線の交点=({mt['xq']:.10g}, {mt['yq']:.10g})."
+        )
+    else:
+        lines.append("McCabe–Thiele図は作成不可：" + res.get("mccabe_error", "理由不明"))
+
+    lines.append("(d) 温度・圧力プロファイル（二軸グラフ）")
+    lines.append("横軸のカテゴリ位置：留出液D=1、原料F=2、缶出液W=3")
+    lines.append(
+        f"左軸の温度点：[({1}, {res['TR']:.10g}), ({2}, {res['TF']:.10g}), ({3}, {res['TW']:.10g})] K"
+    )
+    lines.append(
+        f"右軸の圧力点：[({1}, {res['PR']:.10g}), ({2}, {res['PF']:.10g}), ({3}, {res['PW']:.10g})] kPa"
+    )
+    lines.append("この図は3流れの離散値を線で結んだもので、連続的な相関式を仮定していません。")
     return "\n".join(lines)
 
 
 # Excel export helpers -------------------------------------------------------
 EXCEL_SHEET_NAMES = (
     "設計結果", "流れ・組成", "Antoine・平衡", "Flash計算",
-    "Fenske計算", "Underwood計算", "段数相関", "McCabe-Thiele", "計算過程",
+    "Fenske計算", "Underwood計算", "段数相関", "McCabe-Thiele",
+    "計算過程", "変数・単位", "グラフ式・描画条件",
 )
 
 
@@ -1610,6 +1728,12 @@ def _excel_tables(res, comps):
               [(c.no, c.name, res["zF"][i], res["p_Fi"][i], res["PF"], res["K"][i], res["xF"][i], res["yF"][i], res["feed_liquid_flow"][i], res["feed_vapor_flow"][i]) for i, c in enumerate(comps)]),
         table("フラッシュ関数 f(q) のサンプル", ["q [-]", "f(q) [-]"],
               [(j / 100.0, res["q_func"](j / 100.0)) for j in range(101)]),
+        table("フラッシュ診断グラフの関数式・描画条件", ["項目", "式・条件"], [
+            ("描画関数", "f(q) = Σᵢ z_Fi/[q+(1-q)K_Fi] - 1"),
+            ("横軸・範囲", "q [-]：0 ≤ q ≤ 1"),
+            ("サンプリング", "1001点：q=j/1000, j=0,...,1000"),
+            ("基準・補助線", "f(q)=0 の水平線、採用解 q の垂直線"),
+        ]),
     ]
 
     pairs = fenske_all_pairs(comps, d_flow, w_flow, res["T1"], res["TW"])
@@ -1642,9 +1766,21 @@ def _excel_tables(res, comps):
                     g_rows.append((k, g_val))
             except (ValueError, ZeroDivisionError, OverflowError):
                 continue
+    alpha_pad = max(0.5, (max(res["alphas"]) - min(res["alphas"])) * 0.06)
+    g_k_min = min(res["alphas"]) - alpha_pad
+    g_k_max = max(res["alphas"]) + alpha_pad
     underwood_tables = [
         table("相対揮発度・組成", ["No.", "成分", "α_F1i [-]", "z_Fi [-]", "x_Di [-]"], underwood_alpha_rows),
         table("Underwood根と各最小還流比", ["根No.", "k [-]", "Rm(k) [-]"], root_rows),
+        table("g(k)グラフの関数式・描画条件", ["項目", "式・条件"], [
+            ("実際の描画関数", "g_plot(k) = k Σᵢ[z_Fi/(k-α_F1i)] - (1-q)"),
+            ("根を求める等価式", "Σᵢ[z_Fi/(k-α_F1i)] - (1-q)/k = 0（k≠0）"),
+            ("横軸・範囲", f"k [-]：{g_k_min:.12g} ≤ k ≤ {g_k_max:.12g}"),
+            ("サンプリング", "1601点。等間隔で評価"),
+            ("不連続点・外れ値処理", "|k-α_F1i|<0.025、非有限値、|g_plot(k)|≥30 は描画しない"),
+            ("補助線", "g_plot(k)=0、採用根 k、極 k=α_F1i"),
+            ("padの定義", f"max(0.5, 0.06×(αmax-αmin)) = {alpha_pad:.12g}"),
+        ]),
         table("g(k)サンプル（極の間のみ）", ["k [-]", "g(k) [-]"], g_rows),
         table("採用値", ["項目", "値", "単位"], [
             ("q", res["q"], "-"), ("Rm", res["Rm"], "-"),
@@ -1681,6 +1817,19 @@ def _excel_tables(res, comps):
             ("yq", mt["yq"], "-"), ("階段段数", mt["stages"], "段"),
         ]
         mt_tables.append(table("McCabe–Thieleパラメータ", ["項目", "値", "単位"], mt_params))
+        ql = mt["qline"]
+        qline_formula = (f"x={ql['x']:.12g}（垂直線）" if ql["vertical"]
+                         else f"y={ql['m']:.12g}x+({ql['b']:.12g})")
+        mt_tables.append(table("McCabe–Thieleグラフの関数式・描画条件", ["項目", "式・条件"], [
+            ("気液平衡曲線", f"y_eq = α_av x/[1+(α_av-1)x], α_av={mt['alpha_av']:.12g}"),
+            ("対角線", "y=x"),
+            ("精留部操作線", f"y={mt['m_rect']:.12g}x+({mt['b_rect']:.12g})"),
+            ("回収部操作線", f"y={mt['m_strip']:.12g}x+({mt['b_strip']:.12g})"),
+            ("q線", qline_formula),
+            ("作図範囲", "0≤x≤1、0≤y≤1"),
+            ("サンプリング", "平衡曲線401点、各操作線101点、q線201点。階段作図は計算座標列"),
+            ("近似条件", "プロパン／n-ブタンの擬二成分近似。αは塔頂・塔底値の幾何平均で一定とする"),
+        ]))
         alpha = mt["alpha_av"]
         eq_rows = []
         rect_rows = []
@@ -1726,6 +1875,37 @@ def _excel_tables(res, comps):
         ("x, y", "McCabe–Thieleキー成分の液相・気相モル分率", "-"),
     ]
 
+    graph_formula_tables = [
+        table("フラッシュ診断グラフ f(q)", ["項目", "式・条件"], [
+            ("関数", "f(q) = Σᵢ z_Fi/[q+(1-q)K_Fi] - 1"),
+            ("描画範囲・点数", "0≤q≤1、1001点"),
+            ("補助線", "f(q)=0、採用解q"),
+        ]),
+        table("Underwood診断グラフ g(k)", ["項目", "式・条件"], [
+            ("実際の描画関数", "g_plot(k) = k Σᵢ[z_Fi/(k-α_F1i)] - (1-q)"),
+            ("根を求める等価式", "Σᵢ[z_Fi/(k-α_F1i)] - (1-q)/k = 0（k≠0）"),
+            ("描画範囲", f"{g_k_min:.12g}≤k≤{g_k_max:.12g}"),
+            ("点数・除外条件", "1601点。|k-α_F1i|<0.025、非有限値、|g_plot(k)|≥30 は非表示"),
+            ("補助線", "g_plot(k)=0、採用根、各極 α_F1i"),
+        ]),
+        table("McCabe–Thiele図", ["項目", "式・条件"], (
+            [
+                ("気液平衡曲線", f"y_eq=α_av x/[1+(α_av-1)x], α_av={res['mccabe']['alpha_av']:.12g}"),
+                ("対角線", "y=x"),
+                ("精留部操作線", f"y={res['mccabe']['m_rect']:.12g}x+({res['mccabe']['b_rect']:.12g})"),
+                ("回収部操作線", f"y={res['mccabe']['m_strip']:.12g}x+({res['mccabe']['b_strip']:.12g})"),
+                ("q線", (f"x={res['mccabe']['qline']['x']:.12g}" if res['mccabe']['qline']['vertical'] else
+                          f"y={res['mccabe']['qline']['m']:.12g}x+({res['mccabe']['qline']['b']:.12g})")),
+                ("範囲・点数", "0≤x,y≤1。平衡曲線401点、操作線101点、q線201点。階段作図座標は全点を使用"),
+            ] if res.get("mccabe") else [("状態", "作図不可：" + res.get("mccabe_error", "理由不明"))]
+        )),
+        table("温度・圧力プロファイル", ["流れ", "横軸位置", "温度 [K]（左軸）", "圧力 [kPa]（右軸）"], [
+            ("留出液D", 1, res["TR"], res["PR"]),
+            ("原料F", 2, res["TF"], res["PF"]),
+            ("缶出液W", 3, res["TW"], res["PW"]),
+        ]),
+    ]
+
     report = format_calculation_report(res, comps)
     return [
         ("設計結果", [table("設計条件・主要結果", ["項目", "値", "単位", "備考"], overview_rows)]),
@@ -1738,6 +1918,7 @@ def _excel_tables(res, comps):
         ("McCabe-Thiele", mt_tables),
         ("計算過程", [table("計算過程・式と数値代入", ["No.", "計算過程"], [(i, line) for i, line in enumerate(report.splitlines(), 1)])]),
         ("変数・単位", [table("主な変数と単位", ["記号", "定義・用途", "単位"], variable_rows)]),
+        ("グラフ式・描画条件", graph_formula_tables),
     ]
 
 
@@ -1905,7 +2086,12 @@ def export_to_excel_template(template_path, output_path, sheet_name, start_cell,
     for r_offset, record in enumerate(rows):
         excel_row = start_row + r_offset
         for c_offset, value in enumerate(record):
-            cell = ws.cell(excel_row, start_col + c_offset, value)
+            cell = ws.cell(excel_row, start_col + c_offset)
+            # Preserve the template's original border before changing any value
+            # or adding fallback formatting. This is deliberately explicit:
+            # writing a report must never erase the user's pre-drawn cell frames.
+            original_border = copy_style(cell.border)
+            cell.value = value
             # Keep existing template styles. Only add unobtrusive formatting to empty/default cells.
             if value is not None and cell.style_id == 0:
                 if len(record) == 1 and isinstance(value, str) and value.startswith("【"):
@@ -1921,6 +2107,8 @@ def export_to_excel_template(template_path, output_path, sheet_name, start_cell,
                     and cell.number_format == "General"):
                 cell.number_format = ("0.00E+00" if value != 0 and abs(value) < 1e-6
                                      else number_format)
+            # Restore the exact original border object after all style operations.
+            cell.border = original_border
     # Width changes are intentionally not made in template mode to preserve its layout.
     output_path.parent.mkdir(parents=True, exist_ok=True)
     wb.save(output_path)
@@ -2558,7 +2746,7 @@ class DistillationGUI(tk.Tk):
                 self.last_result, self.last_comps, path,
                 display_digits=self._get_display_digits(),
             )
-            messagebox.showinfo("Excel出力完了", f"10シートの計算データを保存しました。\n{saved}")
+            messagebox.showinfo("Excel出力完了", f"11シートの計算データを保存しました。\n{saved}")
         except Exception as exc:
             messagebox.showerror("Excel出力エラー", str(exc))
 
